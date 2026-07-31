@@ -1,0 +1,372 @@
+#!/bin/sh
+# Minimal rpcd backend for Jio VoWiFi (JODU51642) LuCI status & setup.
+
+jstr() {
+	awk 'BEGIN { ORS="" } {
+		gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\r/, ""); gsub(/\t/, "\\t")
+		if (NR > 1) printf "\\n"
+		printf "%s", $0
+	}'
+}
+
+is_ip() {
+	echo "$1" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'
+}
+
+is_port() {
+	echo "$1" | grep -Eq '^[0-9]{1,5}$' && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+is_user() {
+	echo "$1" | grep -Eq '^[A-Za-z0-9._-]+$'
+}
+
+api_get() {
+	url="http://127.0.0.1:18088$1"
+	if command -v uclient-fetch >/dev/null 2>&1; then
+		uclient-fetch -q -T 3 -O - "$url" 2>/dev/null
+	elif command -v wget >/dev/null 2>&1; then
+		wget -q -T 3 -O - "$url" 2>/dev/null
+	else
+		return 1
+	fi
+}
+
+api_post() {
+	url="http://127.0.0.1:18088$1"
+	payload="$2"
+	if command -v uclient-fetch >/dev/null 2>&1; then
+		uclient-fetch -q -T 20 -O - --post-data="$payload" "$url" 2>/dev/null
+	elif command -v wget >/dev/null 2>&1; then
+		wget -q -T 20 -O - --post-data="$payload" "$url" 2>/dev/null
+	else
+		return 1
+	fi
+}
+
+get_status() {
+	running=false
+	enabled=false
+	pid=""
+	ram_kb=""
+	db_kb=""
+	ims="unknown"
+	sip_listen=""
+	odu_host=""
+	odu_port="22"
+	sip_pass=""
+	has_gateway=false
+	has_key=false
+	live_json="null"
+
+	[ -x /etc/jodu/gateway ] && has_gateway=true
+	[ -s /etc/jodu/odu.key ] && has_key=true
+	[ -x /etc/init.d/jodu ] && /etc/init.d/jodu enabled 2>/dev/null && enabled=true
+	[ -f /etc/jodu/gateway.db ] && db_kb=$(du -k /etc/jodu/gateway.db 2>/dev/null | awk '{print $1}' || true)
+
+	pid=$(pidof gateway 2>/dev/null | awk '{print $1}' || true)
+	if [ -n "$pid" ]; then
+		running=true
+		ram_kb=$(awk '/^VmRSS:/ {print $2}' "/proc/$pid/status" 2>/dev/null || true)
+	fi
+
+	if [ -f /etc/jodu/start ]; then
+		sip_ip=$(sed -n 's/.*-sip-ip[[:space:]]*"\([^"]*\)".*/\1/p' /etc/jodu/start | head -n 1)
+		sip_port=$(sed -n 's/.*-sip-port[[:space:]]*"\([^"]*\)".*/\1/p' /etc/jodu/start | head -n 1)
+		odu_host=$(sed -n 's/.*-odu-host[[:space:]]*"\([^"]*\)".*/\1/p' /etc/jodu/start | head -n 1)
+		odu_port_cfg=$(sed -n 's/.*-odu-port[[:space:]]*"\([^"]*\)".*/\1/p' /etc/jodu/start | head -n 1)
+		[ -n "$odu_port_cfg" ] && odu_port="$odu_port_cfg"
+		[ -n "$sip_ip" ] && sip_listen="${sip_ip}:${sip_port:-5060}"
+	fi
+	if [ -z "$sip_listen" ]; then
+		lan_ip=$(uci -q get network.lan.ipaddr 2>/dev/null || true)
+		lan_ip=${lan_ip%%/*}
+		sip_listen="${lan_ip:-192.168.5.1}:5060"
+	fi
+	if [ -z "$odu_host" ]; then
+		odu_host="root@192.168.3.1"
+	fi
+
+	[ -s /etc/jodu/sip-password ] && sip_pass=$(head -n 1 /etc/jodu/sip-password | tr -d '\r\n')
+
+	if [ -n "$pid" ]; then
+		logs=$(logread 2>/dev/null | grep -F "start[$pid]" | tail -n 20 || true)
+	else
+		logs=$(logread 2>/dev/null | grep -E 'jodu|start\[' | tail -n 20 || true)
+	fi
+
+	last_ims=$(printf '%s\n' "$logs" | grep -E 'IMS registered (true|false)' | tail -n 1 || true)
+	case "$last_ims" in
+		*"IMS registered true"*) ims="registered" ;;
+		*"IMS registered false"*) ims="failed" ;;
+		*) [ "$running" = "true" ] && ims="connecting" || ims="stopped" ;;
+	esac
+
+	if [ "$running" = "true" ]; then
+		api_out=$(api_get "/status" || true)
+		case "$api_out" in
+			\{*\}) live_json="$api_out" ;;
+		esac
+	fi
+
+	printf '{'
+	printf '"running":%s,' "$running"
+	printf '"enabled":%s,' "$enabled"
+	printf '"has_gateway":%s,' "$has_gateway"
+	printf '"has_key":%s,' "$has_key"
+	printf '"pid":"%s",' "$(printf '%s' "$pid" | jstr)"
+	printf '"ram_kb":"%s",' "$(printf '%s' "$ram_kb" | jstr)"
+	printf '"db_kb":"%s",' "$(printf '%s' "$db_kb" | jstr)"
+	printf '"ims":"%s",' "$(printf '%s' "$ims" | jstr)"
+	printf '"sip_listen":"%s",' "$(printf '%s' "$sip_listen" | jstr)"
+	printf '"odu_host":"%s",' "$(printf '%s' "$odu_host" | jstr)"
+	printf '"odu_port":"%s",' "$(printf '%s' "$odu_port" | jstr)"
+	printf '"sip_pass":"%s",' "$(printf '%s' "$sip_pass" | jstr)"
+	printf '"live":%s,' "$live_json"
+	printf '"logs":"%s"' "$(printf '%s' "$logs" | jstr)"
+	printf '}\n'
+}
+
+get_messages() {
+	limit=$(echo "$1" | jsonfilter -e '@.limit' 2>/dev/null || true)
+	case "$limit" in ''|*[!0-9]*) limit=100 ;; esac
+	out=$(api_get "/messages?limit=$limit" || true)
+	if [ -n "$out" ]; then
+		printf '%s\n' "$out"
+	else
+		printf '{"ok":false,"error":"Gateway local API unavailable (start service first)","messages":[]}\n'
+	fi
+}
+
+get_calls() {
+	limit=$(echo "$1" | jsonfilter -e '@.limit' 2>/dev/null || true)
+	case "$limit" in ''|*[!0-9]*) limit=50 ;; esac
+	out=$(api_get "/calls?limit=$limit" || true)
+	if [ -n "$out" ]; then
+		printf '%s\n' "$out"
+	else
+		printf '{"ok":false,"error":"Gateway local API unavailable (start service first)","calls":[]}\n'
+	fi
+}
+
+run_send_sms() {
+	to=$(echo "$1" | jsonfilter -e '@.to' 2>/dev/null || true)
+	body=$(echo "$1" | jsonfilter -e '@.body' 2>/dev/null || true)
+	if [ -z "$to" ] || [ -z "$body" ]; then
+		printf '{"ok":false,"error":"Recipient number and message body are required"}\n'
+		return
+	fi
+	payload=$(printf '{"to":"%s","body":"%s"}' "$(printf '%s' "$to" | jstr)" "$(printf '%s' "$body" | jstr)")
+	out=$(api_post "/sms" "$payload" || true)
+	if [ -n "$out" ]; then
+		printf '%s\n' "$out"
+	else
+		printf '{"ok":false,"error":"Failed to reach gateway SMS API (check IMS registration)"}\n'
+	fi
+}
+
+run_control() {
+	act=$(echo "$1" | jsonfilter -e '@.action' 2>/dev/null || true)
+	case "$act" in
+		start|stop|restart|enable|disable)
+			if [ ! -x /etc/init.d/jodu ]; then
+				printf '{"ok":false,"error":"Service /etc/init.d/jodu is not installed yet"}\n'
+				return
+			fi
+			out=$(/etc/init.d/jodu "$act" 2>&1) || {
+				printf '{"ok":false,"error":"%s"}\n' "$(printf '%s' "$out" | jstr)"
+				return
+			}
+			printf '{"ok":true,"message":"Action %s completed"}\n' "$act"
+			;;
+		*)
+			printf '{"ok":false,"error":"Invalid action"}\n'
+			;;
+	esac
+}
+
+run_setup() {
+	in="$1"
+	sip_ip=$(echo "$in" | jsonfilter -e '@.sip_ip' 2>/dev/null || true)
+	sip_port=$(echo "$in" | jsonfilter -e '@.sip_port' 2>/dev/null || true)
+	odu_ip=$(echo "$in" | jsonfilter -e '@.odu_ip' 2>/dev/null || true)
+	odu_port=$(echo "$in" | jsonfilter -e '@.odu_port' 2>/dev/null || true)
+	odu_user=$(echo "$in" | jsonfilter -e '@.odu_user' 2>/dev/null || true)
+	odu_pass=$(echo "$in" | jsonfilter -e '@.odu_pass' 2>/dev/null || true)
+	custom_sip_pass=$(echo "$in" | jsonfilter -e '@.sip_pass' 2>/dev/null || true)
+	force_regen=$(echo "$in" | jsonfilter -e '@.force_regen' 2>/dev/null || true)
+
+	[ -n "$sip_port" ] || sip_port="5060"
+	[ -n "$odu_port" ] || odu_port="22"
+	[ -n "$odu_user" ] || odu_user="root"
+
+	if [ ! -x /etc/jodu/gateway ]; then
+		printf '{"ok":false,"error":"/etc/jodu/gateway binary not found; install gateway first"}\n'
+		return
+	fi
+	is_ip "$sip_ip" || { printf '{"ok":false,"error":"Invalid Router LAN IP"}\n'; return; }
+	is_port "$sip_port" || { printf '{"ok":false,"error":"Invalid SIP port"}\n'; return; }
+	is_ip "$odu_ip" || { printf '{"ok":false,"error":"Invalid ODU IP"}\n'; return; }
+	is_port "$odu_port" || { printf '{"ok":false,"error":"Invalid ODU SSH port"}\n'; return; }
+	is_user "$odu_user" || { printf '{"ok":false,"error":"Invalid ODU SSH user"}\n'; return; }
+	if [ -z "$odu_pass" ]; then
+		current_host=$(sed -n 's/.*-odu-host[[:space:]]*"\([^"]*\)".*/\1/p' /etc/jodu/start 2>/dev/null | head -n 1)
+		current_port=$(sed -n 's/.*-odu-port[[:space:]]*"\([^"]*\)".*/\1/p' /etc/jodu/start 2>/dev/null | head -n 1)
+		if [ "$current_host" != "$odu_user@$odu_ip" ] || [ "$current_port" != "$odu_port" ] || [ "$force_regen" = "true" ] || [ "$force_regen" = "1" ]; then
+			printf '{"ok":false,"error":"Changing ODU access or regenerating its key requires ODU password SSH access"}\n'
+			return
+		fi
+	fi
+
+	umask 077
+	mkdir -p /etc/jodu /root/.ssh
+	chmod 700 /etc/jodu /root/.ssh
+
+	if [ ! -s /etc/jodu/odu.key ] || [ "$force_regen" = "true" ] || [ "$force_regen" = "1" ]; then
+		rm -f /etc/jodu/odu.key /etc/jodu/odu.key.pub
+		dropbearkey -t ed25519 -f /etc/jodu/odu.key >/dev/null 2>&1 || {
+			printf '{"ok":false,"error":"dropbearkey failed"}\n'; return;
+		}
+		dropbearkey -y -f /etc/jodu/odu.key | grep '^ssh-ed25519 ' > /etc/jodu/odu.key.pub
+		chmod 600 /etc/jodu/odu.key /etc/jodu/odu.key.pub
+	fi
+	if [ ! -s /etc/jodu/odu.key.pub ]; then
+		dropbearkey -y -f /etc/jodu/odu.key | grep '^ssh-ed25519 ' > /etc/jodu/odu.key.pub
+	fi
+	pub_key=$(cat /etc/jodu/odu.key.pub)
+
+	if [ -n "$custom_sip_pass" ]; then
+		printf '%s\n' "$custom_sip_pass" > /etc/jodu/sip-password
+		chmod 600 /etc/jodu/sip-password
+	elif [ ! -s /etc/jodu/sip-password ] || [ "$force_regen" = "true" ] || [ "$force_regen" = "1" ]; then
+		head -c 18 /dev/urandom | hexdump -v -e '1/1 "%02x"' > /etc/jodu/sip-password
+		printf '\n' >> /etc/jodu/sip-password
+		chmod 600 /etc/jodu/sip-password
+	fi
+
+	p_args=""
+	[ "$odu_port" = "22" ] || p_args="-p $odu_port"
+	odu_exec() {
+		y_flag=""
+		[ "${1:-}" = "--pin" ] && { y_flag="-y"; shift; }
+		if [ -n "$odu_pass" ]; then
+			# shellcheck disable=SC2086
+			DROPBEAR_PASSWORD="$odu_pass" dbclient $y_flag -T $p_args "$odu_user@$odu_ip" "$@" 2>&1
+		else
+			# shellcheck disable=SC2086
+			dbclient $y_flag -T $p_args "$odu_user@$odu_ip" "$@" 2>&1
+		fi
+	}
+
+	if [ -n "$odu_pass" ]; then
+	out=$(odu_exec --pin 'test -x /usr/bin/atcli') || {
+		printf '{"ok":false,"error":"ODU SSH or /usr/bin/atcli failed: %s"}\n' "$(printf '%s' "$out" | jstr)"
+		return
+	}
+	csim=$(odu_exec 'timeout -s KILL 10 flock -x /var/lock/jodu_atc.lock timeout -s KILL 6 /usr/bin/atcli '\''AT+CSIM=14,"00A40004023F00"'\''') || {
+		printf '{"ok":false,"error":"AT+CSIM failed: %s"}\n' "$(printf '%s' "$csim" | jstr)"
+		return
+	}
+	echo "$csim" | grep -q '+CSIM:' || {
+		printf '{"ok":false,"error":"Unexpected AT+CSIM response: %s"}\n' "$(printf '%s' "$csim" | jstr)"
+		return
+	}
+
+	reboot_note=""
+	odu_exec 'set -eu; umask 077; mkdir -p /data/jio-bridge-ssh /data/odu; cat > /data/jio-bridge-ssh/odu-access.sh; chmod 700 /data/jio-bridge-ssh/odu-access.sh' <<'EOF' >/dev/null || {
+#!/bin/sh
+set -eu
+export PATH=/bin:/usr/bin:/sbin:/usr/sbin
+raw=${SSH_ORIGINAL_COMMAND:-}
+p1="timeout -s KILL 10 flock -x /var/lock/jodu_atc.lock timeout -s KILL 6 sh -c 'if [ -x /sbin/lux_atc ]; then exec /sbin/lux_atc \"\$1\"; else exec /usr/bin/atcli \"\$1\"; fi' _ '"
+p2="timeout -s KILL 16 flock -x /var/lock/jodu_atc.lock timeout -s KILL 10 /usr/bin/atcli '"
+case "$raw" in
+  "$p1"*"'") at=${raw#"$p1"}; at=${at%\'} ;;
+  "$p2"*"'") at=${raw#"$p2"}; at=${at%\'} ;;
+  *) exit 125 ;;
+esac
+case "$at" in
+  AT+CIMI|AT+CGSN|AT+CGDCONT\?|'AT+CGDCONT=2,"IPV4V6","ims"'|AT+CGACT\?|AT+CGACT=0,2|AT+CGACT=1,2) ;;
+  AT+CSIM=*)
+    pair=${at#AT+CSIM=}
+    len=${pair%%,*}
+    hex=${pair#*,\"}
+    hex=${hex%\"}
+    [ "$at" = "AT+CSIM=$len,\"$hex\"" ] && [ "$len" = "${#hex}" ] || exit 125
+    case "$hex" in *[!A-F0-9]*) exit 125 ;; esac
+    echo "$hex" | grep -Eq '^00(A4000402(3F00|2F00|6F07|6FAD|6F42)|A40000023F00|A404(04|0C)[0-9A-F]{2}A0000000871002([0-9A-F]{2}){0,9}|B000000[49]|B2(0[1-9A-C])04[0-9A-F]{2}|C00000[0-9A-F]{2}|8800812210[0-9A-F]{32}10[0-9A-F]{32})$' || exit 125
+    ;;
+  *) exit 125 ;;
+esac
+exec timeout -s KILL 10 flock -x /var/lock/jodu_atc.lock timeout -s KILL 6 /usr/bin/atcli "$at"
+EOF
+		printf '{"ok":false,"error":"Failed to install jodu-odu-access on ODU"}\n'; return;
+	}
+
+	auth_line="command=\"/data/jio-bridge-ssh/odu-access.sh\",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty $pub_key"
+	printf '%s\n' "$auth_line" | odu_exec 'set -eu; umask 077; touch /data/odu/authorized_keys; line=$(cat); grep -Fqx "$line" /data/odu/authorized_keys || printf "%s\n" "$line" >> /data/odu/authorized_keys; chmod 600 /data/odu/authorized_keys' >/dev/null || {
+		printf '{"ok":false,"error":"Failed to update ODU authorized_keys"}\n'; return;
+	}
+	fi
+
+	cat > /etc/jodu/start <<EOF
+#!/bin/sh
+set -u
+export HOME=/root
+at_odu() {
+    dbclient -p "$odu_port" -i /etc/jodu/odu.key -T "$odu_user@$odu_ip" "timeout -s KILL 16 flock -x /var/lock/jodu_atc.lock timeout -s KILL 10 /usr/bin/atcli '\$1'" </dev/null 2>/dev/null || true
+}
+cgd=\$(at_odu 'AT+CGDCONT?')
+if ! printf '%s\n' "\$cgd" | grep -qi '"ims"'; then
+    at_odu 'AT+CGDCONT=2,"IPV4V6","ims"' >/dev/null
+    sleep 1
+fi
+at_odu 'AT+CGACT=0,2' >/dev/null
+sleep 1
+at_odu 'AT+CGACT=1,2' >/dev/null
+sleep 2
+exec /etc/jodu/gateway -mode serve -dropbear-key /etc/jodu/odu.key -sip-ip "$sip_ip" -sip-port "$sip_port" -odu-host "$odu_user@$odu_ip" -odu-port "$odu_port" < /etc/jodu/sip-password
+EOF
+	chmod 700 /etc/jodu/start
+
+	cat > /etc/init.d/jodu <<'EOF'
+#!/bin/sh /etc/rc.common
+START=98
+STOP=10
+USE_PROCD=1
+
+start_service() {
+    procd_open_instance
+    procd_set_param command /etc/jodu/start
+    procd_set_param respawn 300 60 0
+    procd_set_param term_timeout 20
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_set_param env HOME=/root GOMEMLIMIT=40MiB GOGC=50
+    procd_close_instance
+}
+EOF
+	chmod 755 /etc/init.d/jodu
+
+	/etc/init.d/jodu enable >/dev/null 2>&1 || true
+	/etc/init.d/jodu restart >/dev/null 2>&1 || true
+
+	printf '{"ok":true,"message":"Setup complete and service restarted%s"}\n' "$reboot_note"
+}
+
+case "$1" in
+	list)
+		echo '{ "status": { }, "messages": { "limit": 100 }, "calls": { "limit": 50 }, "send_sms": { "to": "str", "body": "str" }, "control": { "action": "str" }, "setup": { "sip_ip": "str", "sip_port": "str", "odu_ip": "str", "odu_port": "str", "odu_user": "str", "odu_pass": "str", "sip_pass": "str", "force_regen": "bool" } }'
+		;;
+	call)
+		read -r in || in=""
+		case "$2" in
+			status) get_status ;;
+			messages) get_messages "$in" ;;
+			calls) get_calls "$in" ;;
+			send_sms) run_send_sms "$in" ;;
+			control) run_control "$in" ;;
+			setup) run_setup "$in" ;;
+		esac
+		;;
+esac

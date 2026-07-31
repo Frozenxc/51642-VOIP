@@ -1,0 +1,13 @@
+{
+	"admin/services/jodu": {
+		"title": "Jio VoWiFi",
+		"order": 90,
+		"action": {
+			"type": "view",
+			"path": "jodu"
+		},
+		"depends": {
+			"acl": [ "luci-app-jodu" ]
+		}
+	}
+}

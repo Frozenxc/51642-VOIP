@@ -1,0 +1,10 @@
+*.tmp
+*.log
+__pycache__/
+odu-root-password.txt
+admin-odu-key
+admin-odu-key.pub
+odu-client.pub
+*.db
+*.db-shm
+*.db-wal

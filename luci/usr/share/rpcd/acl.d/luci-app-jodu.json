@@ -1,0 +1,15 @@
+{
+	"luci-app-jodu": {
+		"description": "Manage Jio VoWiFi to SIP gateway status, SMS, calls, and setup",
+		"read": {
+			"ubus": {
+				"jodu": [ "status", "messages", "calls" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"jodu": [ "control", "setup", "send_sms" ]
+			}
+		}
+	}
+}
