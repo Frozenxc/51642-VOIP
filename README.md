@@ -63,8 +63,8 @@ flowchart LR
 
     GW <-- "Restricted SSH (USIM AKA + AT)" --> HELPER
     GW <-- "IKEv2 + VirtualNIC" --> EPDG
-    GW <-- "SIP UDP :5060 + RTP (PCMU <-> AMR-NB)" --> PHONE1
-    GW <-- "SIP UDP :5060 + RTP (PCMU <-> AMR-NB)" --> PHONE2
+    GW <-- "SIP UDP :5060 + RTP (Opus/PCMU <-> AMR-WB/AMR-NB)" --> PHONE1
+    GW <-- "SIP UDP :5060 + RTP (Opus/PCMU <-> AMR-WB/AMR-NB)" --> PHONE2
 ```
 
 ### Startup, Auth & Call/SMS Flow
@@ -88,8 +88,8 @@ sequenceDiagram
     GW->>Jio: Complete IKEv2 -> Tunnel CONNECTED
     GW->>Jio: IMS SIP REGISTER (IPsec / Sec-Agree)
     Jio-->>GW: 200 OK (IMS registered, MSISDN)
-    SIP->>GW: Outbound/Inbound Call (PCMU + RFC 4733 DTMF)
-    GW->>Jio: Transcode AMR-NB + forward RTP/DTMF
+    SIP->>GW: Outbound/Inbound Call (Opus 16k / PCMU + RFC 4733 DTMF)
+    GW->>Jio: Transcode AMR-WB 16k / AMR-NB + forward RTP/DTMF
     SIP->>GW: Send/Read SMS (SIP MESSAGE or LuCI /sms)
     GW->>Jio: RP-DATA MO/MT SMS (saved in gateway.db)
 ```
@@ -122,36 +122,42 @@ sequenceDiagram
 
 ## Quick Install
 
-### Option A: Stream directly from your PC (no `unzip` needed on OpenWrt)
+### Option A (Recommended): Install directly inside OpenWrt IDU SSH (`wget`)
 
-Stock OpenWrt images often do not include `unzip`. From this repo directory on your PC:
+SSH into your OpenWrt IDU (`ssh root@192.168.5.1`) and run:
+
+```sh
+wget -O /tmp/51642-voip.tar.gz https://github.com/frozenxc/51642-VOIP/archive/refs/heads/main.tar.gz && \
+  tar -xzf /tmp/51642-voip.tar.gz -C /tmp && \
+  sh /tmp/51642-VOIP-main/install.sh && \
+  rm -rf /tmp/51642-voip.tar.gz /tmp/51642-VOIP-main
+```
+
+*(Non-interactive example inside IDU SSH:)*
+
+```sh
+wget -O /tmp/51642-voip.tar.gz https://github.com/frozenxc/51642-VOIP/archive/refs/heads/main.tar.gz && \
+  tar -xzf /tmp/51642-voip.tar.gz -C /tmp && \
+  SIP_IP=192.168.5.1 SIP_PORT=5060 ODU_IP=192.168.3.1 ODU_USER=root ODU_PORT=22 ODU_PASS=your_odu_pass sh /tmp/51642-VOIP-main/install.sh && \
+  rm -rf /tmp/51642-voip.tar.gz /tmp/51642-VOIP-main
+```
+
+### Option B: Stream from your PC over SSH (offline/local repo)
+
+If your router has no internet access yet, run this from the cloned repo directory on your PC:
 
 ```sh
 tar --exclude='.git' --exclude='src' -czf - . | \
   ssh root@192.168.5.1 'mkdir -p /tmp/jodu-openwrt && tar -xzf - -C /tmp/jodu-openwrt && sh /tmp/jodu-openwrt/install.sh && rm -rf /tmp/jodu-openwrt'
 ```
 
-### Option B: Run `install.sh` directly on OpenWrt
-
-If you copied this folder (or extracted `jodu-openwrt-51642.zip`) onto your OpenWrt router:
-
-```sh
-cd jodu-openwrt
-sh install.sh
-```
-
-**Prompts & Defaults:**
+**Installer Prompts & Defaults:**
 - **OpenWrt LAN IP:** `192.168.5.1` (auto-detected via UCI)
 - **OpenWrt SIP port:** `5060`
 - **JODU51642 ODU IP:** `192.168.3.1`
 - **JODU51642 SSH user:** `root`
 - **JODU51642 SSH port:** `22`
 - **JODU51642 SSH password:** your ODU root password
-
-Non-interactive example:
-```sh
-SIP_IP=192.168.5.1 SIP_PORT=5060 ODU_IP=192.168.3.1 ODU_USER=root ODU_PORT=22 ODU_PASS=your_odu_pass sh install.sh
-```
 
 ---
 
@@ -172,7 +178,7 @@ After installation, open **`http://192.168.5.1`** → **Services → Jio VoWiFi*
 - **Auth Username:** `phone`
 - **Auth Password:** View in LuCI (**Services → Jio VoWiFi**) or run `cat /etc/jodu/sip-password` on the router
 - **Outbound Proxy / Transport:** `sip:192.168.5.1:5060;transport=udp`
-- **Audio Codec:** `PCMU` (G.711 u-law)
+- **Audio Codec:** `Opus` (16 kHz HD Voice) or `PCMU` (G.711 u-law)
 - **DTMF Mode:** `RFC 4733` / `RFC 2833` (RTP)
 
 ---
@@ -198,4 +204,28 @@ CGO_ENABLED=1 GOOS=linux GOARCH=arm64 \
 logread | grep 'start\['           # View gateway & IMS registration logs
 ubus call jodu status              # Query JSON status (includes MSISDN, devices)
 ubus call jodu messages '{"limit":20}'  # List saved SMS
+```
+
+---
+
+## Uninstall / Remove
+
+Run inside OpenWrt IDU SSH (`ssh root@192.168.5.1`) to stop the service and remove all gateway and LuCI files:
+
+```sh
+/etc/init.d/jodu stop 2>/dev/null || true
+/etc/init.d/jodu disable 2>/dev/null || true
+rm -rf /etc/jodu /etc/init.d/jodu \
+  /usr/libexec/rpcd/jodu \
+  /usr/share/luci/menu.d/luci-app-jodu.json \
+  /usr/share/rpcd/acl.d/luci-app-jodu.json \
+  /www/luci-static/resources/view/jodu.js \
+  /tmp/luci-indexcache /tmp/luci-modulecache
+/etc/init.d/rpcd restart
+```
+
+*(Optional)* Also remove the restricted SSH helper from the ODU (`192.168.3.1`):
+
+```sh
+ssh root@192.168.3.1 'rm -rf /data/jio-bridge-ssh && sed -i "/jio-bridge-ssh/d" /data/ssh/authorized_keys ~/.ssh/authorized_keys 2>/dev/null || true'
 ```

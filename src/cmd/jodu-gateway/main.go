@@ -138,7 +138,11 @@ func run() error {
 		line.IMSI, line.IMEI, line.MCC, line.MNC, line.SMSC = id.imsi, id.imei, id.mcc, id.mnc, id.smsc
 	}
 	settings.UpdateGlobal(func(c *config.Config) {
-		c.SIP.ListenUDP = ip + ":" + port
+		listenIP := ip
+		if *mode == "serve" {
+			listenIP = "0.0.0.0"
+		}
+		c.SIP.ListenUDP = listenIP + ":" + port
 		c.SIP.ListenTCP = ""
 		c.SIP.ListenTLS = ""
 		c.SIP.RoutingMode = "account"

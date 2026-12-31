@@ -14,7 +14,7 @@ func TestJioEarlyUpdate(t *testing.T) {
 	srv := newLocalSIPAuthTestServer(t, nil)
 	defer srv.Close()
 	line := config.LineConfig{ID: "sim", JioODU: true}
-	srv.jioEarlyMedia["early"] = earlyMedia{line.ID, netip.MustParseAddr("192.0.2.2"), 30124}
+	srv.jioEarlyMedia["early"] = earlyMedia{line.ID, netip.MustParseAddr("192.0.2.2"), 30124, nil}
 	req := &ua.Message{Method: "UPDATE", RequestURI: "sip:test@example.invalid"}
 	req.AddHeader("Call-ID", "early")
 	req.AddHeader("Session-Expires", "1800")
@@ -29,8 +29,13 @@ func TestJioEarlyUpdate(t *testing.T) {
 		t.Fatal("missing UPDATE answer")
 	}
 	sdp, err := media.ParseSDP(string(resp.Body))
-	if err != nil || sdp.Addr.String() != "192.0.2.2" || sdp.Port != 30124 || sdp.AMRPayload != 98 || !sdp.OctetAligned {
+	if err != nil || sdp.Addr.String() != "192.0.2.2" || sdp.Port != 30124 || !sdp.UseAMRWB || sdp.AMRWBPayload != 97 || !sdp.AMRWBOctetAligned {
 		t.Fatal("media allocation mismatch")
+	}
+	req.Body = []byte("v=0\r\nc=IN IP4 192.0.2.3\r\nm=audio 30002 RTP/AVP 110\r\na=rtpmap:110 AMR-WB/16000\r\n")
+	srv.HandleInboundIMSRequest(line, nil, req, send)
+	if resp.StatusCode != 200 || !strings.Contains(string(resp.Body), "110 AMR-WB") || string(srv.jioEarlyMedia["early"].updated) != string(req.Body) {
+		t.Fatal("wideband update lost")
 	}
 	req.SetHeader("Call-ID", "other")
 	srv.HandleInboundIMSRequest(line, nil, req, send)

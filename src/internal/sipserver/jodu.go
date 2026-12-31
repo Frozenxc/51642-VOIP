@@ -12,15 +12,15 @@ import (
 )
 
 type earlyMedia struct {
-	line string
-	ip   netip.Addr
-	port uint16
+	line    string
+	ip      netip.Addr
+	port    uint16
+	updated []byte
 }
 
 var (
 	expiresZero = regexp.MustCompile("(?i);[ \t]*expires[ \t]*=[ \t]*0([ \t]*;|[ \t]*$)")
 	smsSender   = regexp.MustCompile("^[+a-zA-Z0-9_.-]{1,40}$")
-	amrOffer    = regexp.MustCompile("(?mi)^a=rtpmap:[0-9]+[ \t]+AMR/8000([/ \r\n]|$)")
 )
 
 func isUnregister(req *ua.Message) bool {
@@ -30,16 +30,18 @@ func isUnregister(req *ua.Message) bool {
 // A body-carrying UPDATE may arrive after 183, before the original INVITE
 // transaction completes. Answer on the original local RTP allocation.
 func (s *Server) answerEarlyUpdate(lineID string, req *ua.Message) *ua.Message {
-	s.mu.RLock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	alloc, exists := s.jioEarlyMedia[req.CallID()]
-	s.mu.RUnlock()
 	if !exists || alloc.line != lineID {
 		return ua.BuildResponseFor(req, 488, "Not Acceptable Here")
 	}
 	offer, err := media.ParseSDP(string(req.Body))
-	if err != nil || !amrOffer.Match(req.Body) {
+	if err != nil || (offer.AMRPayload == 0 && !offer.UseAMRWB) {
 		return ua.BuildResponseFor(req, 488, "Not Acceptable Here")
 	}
+	alloc.updated = append([]byte(nil), req.Body...)
+	s.jioEarlyMedia[req.CallID()] = alloc
 	resp := ua.BuildResponseFor(req, 200, "OK")
 	resp.SetHeader("Content-Type", "application/sdp")
 	resp.Body = []byte(media.BuildIMSSDPAnswer(alloc.ip, alloc.port, offer))
@@ -78,9 +80,9 @@ func (s *Server) ForwardText(lineID, user, sender, body string) bool {
 	if !smsSender.MatchString(sender) {
 		sender = "unknown"
 	}
-	ip := s.advertisedIP()
 	sent := false
 	for _, ct := range targets {
+		ip := s.advertisedIPForPeer(ct.Peer)
 		targetUser := ct.ContactUser
 		if targetUser == "" {
 			targetUser = ct.Username

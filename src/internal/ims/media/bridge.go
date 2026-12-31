@@ -13,11 +13,11 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"unsafe"
 
 	"jodu51642-openwrt/internal/epdg/netstack"
@@ -141,30 +141,10 @@ func (c *AMRCodec) Close() {
 
 // AMRPayloadToPCMU decodes an RFC 4867 AMR RTP payload into 160 bytes (20ms) of G.711 PCMU!
 func (c *AMRCodec) AMRPayloadToPCMU(rtpPayload []byte) ([]byte, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.dec == nil || len(rtpPayload) < 2 {
-		return nil, fmt.Errorf("amr: invalid payload")
+	pcm, err := c.AMRPayloadToPCM16(rtpPayload)
+	if err != nil {
+		return nil, err
 	}
-
-	var amrFrame []byte
-	if c.octetAligned {
-		// RFC 4867 §4.4 Octet-aligned: [0]=CMR(4b)+Rsv(4b), [1]=F(1)+FT(4)+Q(1)+P(2), [2..]=speech bits
-		toc := rtpPayload[1]
-		amrFrame = make([]byte, 1+len(rtpPayload)-2)
-		amrFrame[0] = toc & 0x7C
-		copy(amrFrame[1:], rtpPayload[2:])
-	} else {
-		// RFC 4867 §4.3 Bandwidth-efficient: 4-bit CMR + 6-bit TOC (F:1, FT:4, Q:1) + speech bits shifted by 10 bits!
-		amrFrame = unpackBandwidthEfficientAMR(rtpPayload)
-	}
-	if len(amrFrame) < 1 {
-		return nil, fmt.Errorf("amr: empty unpacked frame")
-	}
-
-	var pcm [160]C.short
-	C.Decoder_Interface_Decode(c.dec, (*C.uchar)(unsafe.Pointer(&amrFrame[0])), &pcm[0], 0)
-
 	ulaw := make([]byte, 160)
 	for i := 0; i < 160; i++ {
 		ulaw[i] = linearToUlaw(int16(pcm[i]))
@@ -229,6 +209,13 @@ func (c *AMRCodec) AMRPayloadToPCM16(rtpPayload []byte) ([]int16, error) {
 	if c.dec == nil || len(rtpPayload) < 2 {
 		return nil, fmt.Errorf("amr: invalid payload")
 	}
+	ft, bad, err := checkAMRFrame(rtpPayload, c.octetAligned, &nbBits)
+	if err != nil {
+		return nil, err
+	}
+	if ft == 15 {
+		return make([]int16, 160), nil
+	}
 	var amrFrame []byte
 	if c.octetAligned {
 		amrFrame = make([]byte, 1+len(rtpPayload)-2)
@@ -241,7 +228,7 @@ func (c *AMRCodec) AMRPayloadToPCM16(rtpPayload []byte) ([]int16, error) {
 		return nil, fmt.Errorf("amr: empty unpacked frame")
 	}
 	out := make([]int16, 160)
-	C.Decoder_Interface_Decode(c.dec, (*C.uchar)(unsafe.Pointer(&amrFrame[0])), (*C.short)(unsafe.Pointer(&out[0])), 0)
+	C.Decoder_Interface_Decode(c.dec, (*C.uchar)(unsafe.Pointer(&amrFrame[0])), (*C.short)(unsafe.Pointer(&out[0])), C.int(bad))
 	return out, nil
 }
 
@@ -281,13 +268,13 @@ func packBandwidthEfficientAMR(raw []byte) []byte {
 	ft := (toc >> 3) & 0x0F
 	q := (toc >> 2) & 1
 	speech := raw[1:]
-	totalBits := 10 + len(speech)*8
+	totalBits := 10 + nbBits[ft]
 	out := make([]byte, (totalBits+7)/8)
 	// CMR = 15 (1111)
 	out[0] = 0xF0 | (f << 3) | (ft >> 1)
 	out[1] = ((ft & 1) << 7) | (q << 6)
 
-	for bitIdx := 0; bitIdx < len(speech)*8; bitIdx++ {
+	for bitIdx := 0; bitIdx < nbBits[ft] && bitIdx < len(speech)*8; bitIdx++ {
 		val := (speech[bitIdx/8] >> uint(7-(bitIdx%8))) & 1
 		dstBit := 10 + bitIdx
 		out[dstBit/8] |= val << uint(7-(dstBit%8))
@@ -297,16 +284,27 @@ func packBandwidthEfficientAMR(raw []byte) []byte {
 
 // SDPInfo holds parsed RTP media endpoint details from an IMS or local SIP SDP body.
 type SDPInfo struct {
-	Addr         netip.Addr
-	Port         uint16
-	AMRPayload   uint8
-	OctetAligned bool
-	AMRFmtp      string
-	PCMUPayload  uint8
-	DTMFPayload  uint8 // 0 when telephone-event/8000 is not present in SDP
-	DTMFFmtp     string
-	PTime        int
-	MaxPTime     int
+	Addr              netip.Addr
+	Port              uint16
+	AMRPayload        uint8
+	OctetAligned      bool
+	AMRFmtp           string
+	AMRWBPayload      uint8
+	AMRWBOctetAligned bool
+	AMRWBFmtp         string
+	UseAMRWB          bool
+	PCMUPayload       uint8
+	OpusPayload       uint8
+	OpusFmtp          string
+	UseOpus           bool
+	G722Payload       uint8
+	UseG722           bool
+	DTMFPayload       uint8 // 0 when telephone-event/8000 is not present in SDP
+	DTMFFmtp          string
+	DTMF16kPayload    uint8 // 0 when telephone-event/16000 is not present in SDP
+	DTMF16kFmtp       string
+	PTime             int
+	MaxPTime          int
 }
 
 func fmtpHasOctetAlign1(fmtp string) bool {
@@ -339,7 +337,7 @@ func fmtpHasMode(fmtp string, want int) bool {
 // ParseSDP extracts media connection IP, audio port, and negotiated AMR / PCMU / DTMF payload types from an SDP offer/answer.
 func ParseSDP(sdp string) (SDPInfo, error) {
 	info := SDPInfo{
-		AMRPayload:  96,
+
 		PCMUPayload: 0,
 		DTMFPayload: 0,
 	}
@@ -374,7 +372,7 @@ func ParseSDP(sdp string) (SDPInfo, error) {
 			}
 		} else if strings.HasPrefix(l, "a=rtpmap:") {
 			rest := l[9:]
-			sp := strings.IndexByte(rest, ' ')
+			sp := strings.IndexAny(rest, " \t")
 			if sp > 0 {
 				pt, err := strconv.ParseUint(rest[:sp], 10, 8)
 				if err == nil {
@@ -383,7 +381,7 @@ func ParseSDP(sdp string) (SDPInfo, error) {
 			}
 		} else if strings.HasPrefix(l, "a=fmtp:") {
 			rest := l[7:]
-			sp := strings.IndexByte(rest, ' ')
+			sp := strings.IndexAny(rest, " \t")
 			if sp > 0 {
 				pt, err := strconv.ParseUint(rest[:sp], 10, 8)
 				if err == nil {
@@ -404,21 +402,28 @@ func ParseSDP(sdp string) (SDPInfo, error) {
 		return info, fmt.Errorf("sdp: missing c= IP or m=audio port")
 	}
 
-	// Build deterministic candidate order: m=audio order first, then any extra rtpmap keys sorted.
-	orderedPTs := append([]uint8(nil), mediaPTs...)
-	seen := make(map[uint8]bool, len(mediaPTs))
-	for _, pt := range mediaPTs {
-		seen[pt] = true
-	}
-	var extraPTs []int
-	for pt := range rtpmaps {
-		if !seen[pt] {
-			extraPTs = append(extraPTs, int(pt))
+	// Only payloads listed on the audio m-line can be selected.
+	orderedPTs := mediaPTs
+
+	// Prefer AMR-WB/16000 when offered (prioritizing mode 8 = 23.85 kbps).
+	var amrWBCandidates []uint8
+	for _, pt := range orderedPTs {
+		if strings.HasPrefix(rtpmaps[pt], "AMR-WB/16000") {
+			amrWBCandidates = append(amrWBCandidates, pt)
 		}
 	}
-	sort.Ints(extraPTs)
-	for _, pt := range extraPTs {
-		orderedPTs = append(orderedPTs, uint8(pt))
+	if len(amrWBCandidates) > 0 {
+		chosen := amrWBCandidates[0]
+		for _, pt := range amrWBCandidates {
+			if fmtpHasMode(fmtps[pt], 8) {
+				chosen = pt
+				break
+			}
+		}
+		info.AMRWBPayload = chosen
+		info.AMRWBFmtp = fmtps[chosen]
+		info.AMRWBOctetAligned = fmtpHasOctetAlign1(info.AMRWBFmtp)
+		info.UseAMRWB = true
 	}
 
 	// Prefer AMR/8000 candidates in offer order, prioritizing those without mode-set or allowing mode 7 (MR122).
@@ -443,12 +448,36 @@ func ParseSDP(sdp string) (SDPInfo, error) {
 	}
 
 	for _, pt := range orderedPTs {
+		if strings.HasPrefix(rtpmaps[pt], "OPUS/48000") {
+			info.OpusPayload = pt
+			info.OpusFmtp = fmtps[pt]
+			info.UseOpus = true
+			break
+		}
+	}
+
+	for _, pt := range orderedPTs {
+		if strings.HasPrefix(rtpmaps[pt], "G722/8000") || strings.HasPrefix(rtpmaps[pt], "G722/16000") || (pt == 9 && rtpmaps[pt] == "") {
+			info.G722Payload = pt
+			info.UseG722 = true
+			break
+		}
+	}
+
+	for _, pt := range orderedPTs {
 		if strings.HasPrefix(rtpmaps[pt], "PCMU/8000") || pt == 0 {
 			info.PCMUPayload = pt
 			break
 		}
 	}
 
+	for _, pt := range orderedPTs {
+		if strings.HasPrefix(rtpmaps[pt], "TELEPHONE-EVENT/16000") {
+			info.DTMF16kPayload = pt
+			info.DTMF16kFmtp = fmtps[pt]
+			break
+		}
+	}
 	for _, pt := range orderedPTs {
 		if strings.HasPrefix(rtpmaps[pt], "TELEPHONE-EVENT/8000") {
 			info.DTMFPayload = pt
@@ -459,7 +488,7 @@ func ParseSDP(sdp string) (SDPInfo, error) {
 	return info, nil
 }
 
-// BuildIMSSDP constructs a 3GPP VoWiFi compliant AMR-NB SDP offer bound to the SIM's VirtualNIC IP.
+// BuildIMSSDP constructs a 3GPP VoWiFi compliant AMR-WB + AMR-NB SDP offer bound to the SIM's VirtualNIC IP.
 func BuildIMSSDP(localIP netip.Addr, rtpPort uint16, amrPT uint8, octetAligned bool) string {
 	ipVer := "IP4"
 	if localIP.Is6() {
@@ -472,20 +501,35 @@ func BuildIMSSDP(localIP netip.Addr, rtpPort uint16, amrPT uint8, octetAligned b
 	if amrPT == 0 {
 		amrPT = 96
 	}
+	amrWBPT := uint8(97)
+	if amrPT == amrWBPT {
+		amrWBPT = 98
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "v=0\r\n")
 	fmt.Fprintf(&b, "o=- 39001 39001 IN %s %s\r\n", ipVer, localIP.String())
 	fmt.Fprintf(&b, "s=-\r\n")
 	fmt.Fprintf(&b, "c=IN %s %s\r\n", ipVer, localIP.String())
-	fmt.Fprintf(&b, "b=AS:41\r\n")
+	fmt.Fprintf(&b, "b=AS:64\r\n")
 	fmt.Fprintf(&b, "t=0 0\r\n")
-	fmt.Fprintf(&b, "m=audio %d RTP/AVP %d 101\r\n", rtpPort, amrPT)
+	// Offer both RFC 4867 wideband layouts before narrowband fallback.
+	alt := uint8(99)
+	if alt == amrPT {
+		alt = 100
+	}
+	fmt.Fprintf(&b, "m=audio %d RTP/AVP %d %d %d 102 101\r\n", rtpPort, amrWBPT, alt, amrPT)
+	for i, pt := range []uint8{amrWBPT, alt} {
+		fmt.Fprintf(&b, "a=rtpmap:%d AMR-WB/16000/1\r\n", pt)
+		fmt.Fprintf(&b, "a=fmtp:%d mode-change-capability=2;max-red=0;octet-align=%d\r\n", pt, oa^i)
+	}
 	fmt.Fprintf(&b, "a=rtpmap:%d AMR/8000/1\r\n", amrPT)
 	fmt.Fprintf(&b, "a=fmtp:%d mode-change-capability=2;max-red=0;octet-align=%d\r\n", amrPT, oa)
+	fmt.Fprintf(&b, "a=rtpmap:102 telephone-event/16000\r\n")
+	fmt.Fprintf(&b, "a=fmtp:102 0-15\r\n")
 	fmt.Fprintf(&b, "a=rtpmap:101 telephone-event/8000\r\n")
 	fmt.Fprintf(&b, "a=fmtp:101 0-15\r\n")
 	fmt.Fprintf(&b, "a=ptime:20\r\n")
-	fmt.Fprintf(&b, "a=maxptime:240\r\n")
+	fmt.Fprintf(&b, "a=maxptime:20\r\n")
 	fmt.Fprintf(&b, "a=sendrecv\r\n")
 	// Offer 3GPP resource-reservation preconditions. Real VoWiFi UEs include
 	// these for calls that break out to the CS/PSTN network; carriers such as
@@ -497,13 +541,61 @@ func BuildIMSSDP(localIP netip.Addr, rtpPort uint16, amrPT uint8, octetAligned b
 	return b.String()
 }
 
-// BuildIMSSDPAnswer constructs an RFC 3264 compliant AMR-NB SDP answer matching the carrier's incoming INVITE offer
-// (preserving offered AMR PT, fmtp, optional telephone-event PT/fmtp, ptime, and maxptime).
+// BuildIMSSDPAnswer constructs an RFC 3264 compliant AMR-WB or AMR-NB SDP answer matching the carrier's incoming INVITE offer.
 func BuildIMSSDPAnswer(localIP netip.Addr, rtpPort uint16, offer SDPInfo) string {
 	ipVer := "IP4"
 	if localIP.Is6() {
 		ipVer = "IP6"
 	}
+	// Both codec loops consume a single 20 ms frame per RTP packet.
+	const ptime, maxptime = 20, 20
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "v=0\r\n")
+	fmt.Fprintf(&b, "o=- 39001 39001 IN %s %s\r\n", ipVer, localIP.String())
+	fmt.Fprintf(&b, "s=-\r\n")
+	fmt.Fprintf(&b, "c=IN %s %s\r\n", ipVer, localIP.String())
+
+	if offer.UseAMRWB && offer.AMRWBPayload > 0 {
+		wbPT := offer.AMRWBPayload
+		oa := 0
+		if offer.AMRWBOctetAligned {
+			oa = 1
+		}
+		dtmfPT := offer.DTMF16kPayload
+		dtmfRate := 16000
+		dtmfFmtp := strings.TrimSpace(offer.DTMF16kFmtp)
+		if dtmfPT == 0 && offer.DTMFPayload > 0 {
+			dtmfPT = offer.DTMFPayload
+			dtmfRate = 8000
+			dtmfFmtp = strings.TrimSpace(offer.DTMFFmtp)
+		}
+		fmt.Fprintf(&b, "b=AS:64\r\n")
+		fmt.Fprintf(&b, "t=0 0\r\n")
+		if dtmfPT > 0 {
+			fmt.Fprintf(&b, "m=audio %d RTP/AVP %d %d\r\n", rtpPort, wbPT, dtmfPT)
+		} else {
+			fmt.Fprintf(&b, "m=audio %d RTP/AVP %d\r\n", rtpPort, wbPT)
+		}
+		fmt.Fprintf(&b, "a=rtpmap:%d AMR-WB/16000/1\r\n", wbPT)
+		if strings.TrimSpace(offer.AMRWBFmtp) != "" {
+			fmt.Fprintf(&b, "a=fmtp:%d %s\r\n", wbPT, strings.TrimSpace(offer.AMRWBFmtp))
+		} else {
+			fmt.Fprintf(&b, "a=fmtp:%d mode-change-capability=2;max-red=0;octet-align=%d\r\n", wbPT, oa)
+		}
+		if dtmfPT > 0 {
+			if dtmfFmtp == "" {
+				dtmfFmtp = "0-15"
+			}
+			fmt.Fprintf(&b, "a=rtpmap:%d telephone-event/%d\r\n", dtmfPT, dtmfRate)
+			fmt.Fprintf(&b, "a=fmtp:%d %s\r\n", dtmfPT, dtmfFmtp)
+		}
+		fmt.Fprintf(&b, "a=ptime:%d\r\n", ptime)
+		fmt.Fprintf(&b, "a=maxptime:%d\r\n", maxptime)
+		fmt.Fprintf(&b, "a=sendrecv\r\n")
+		return b.String()
+	}
+
 	amrPT := offer.AMRPayload
 	if amrPT == 0 {
 		amrPT = 96
@@ -512,20 +604,6 @@ func BuildIMSSDPAnswer(localIP netip.Addr, rtpPort uint16, offer SDPInfo) string
 	if offer.OctetAligned {
 		oa = 1
 	}
-	ptime := offer.PTime
-	if ptime <= 0 {
-		ptime = 20
-	}
-	maxptime := offer.MaxPTime
-	if maxptime <= 0 {
-		maxptime = 40
-	}
-
-	var b strings.Builder
-	fmt.Fprintf(&b, "v=0\r\n")
-	fmt.Fprintf(&b, "o=- 39001 39001 IN %s %s\r\n", ipVer, localIP.String())
-	fmt.Fprintf(&b, "s=-\r\n")
-	fmt.Fprintf(&b, "c=IN %s %s\r\n", ipVer, localIP.String())
 	fmt.Fprintf(&b, "b=AS:41\r\n")
 	fmt.Fprintf(&b, "t=0 0\r\n")
 	if offer.DTMFPayload > 0 {
@@ -553,20 +631,38 @@ func BuildIMSSDPAnswer(localIP netip.Addr, rtpPort uint16, offer SDPInfo) string
 	return b.String()
 }
 
-// BuildLocalSIPSDP constructs a standard LAN SIP client SDP offer/answer (G.711 PCMU + RFC4733 DTMF).
+// BuildLocalSIPSDP constructs a LAN SIP client SDP offer (Opus 16 kHz HD Voice + G.711 PCMU + RFC4733 DTMF).
 func BuildLocalSIPSDP(advertiseIP string, hostRTPPort uint16) string {
+	return BuildLocalSIPSDPForOffer(advertiseIP, hostRTPPort, SDPInfo{UseOpus: true, OpusPayload: 111, DTMFPayload: 101}, "sendrecv")
+}
+
+// BuildLocalSIPSDPForOffer constructs a LAN SIP SDP matching the peer's offered Opus PT (or PCMU fallback) and direction.
+func BuildLocalSIPSDPForOffer(advertiseIP string, hostRTPPort uint16, offer SDPInfo, dir string) string {
+	if dir == "" {
+		dir = "sendrecv"
+	}
+	dtmfPT := offer.DTMFPayload
+	if dtmfPT == 0 {
+		dtmfPT = 101
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "v=0\r\n")
 	fmt.Fprintf(&b, "o=vowifigw 20001 20001 IN IP4 %s\r\n", advertiseIP)
 	fmt.Fprintf(&b, "s=VoWiFi Gateway\r\n")
 	fmt.Fprintf(&b, "c=IN IP4 %s\r\n", advertiseIP)
 	fmt.Fprintf(&b, "t=0 0\r\n")
-	fmt.Fprintf(&b, "m=audio %d RTP/AVP 0 101\r\n", hostRTPPort)
+	if offer.UseOpus && offer.OpusPayload > 0 {
+		fmt.Fprintf(&b, "m=audio %d RTP/AVP %d 0 %d\r\n", hostRTPPort, offer.OpusPayload, dtmfPT)
+		fmt.Fprintf(&b, "a=rtpmap:%d opus/48000/2\r\n", offer.OpusPayload)
+		fmt.Fprintf(&b, "a=fmtp:%d minptime=10;useinbandfec=1\r\n", offer.OpusPayload)
+	} else {
+		fmt.Fprintf(&b, "m=audio %d RTP/AVP 0 %d\r\n", hostRTPPort, dtmfPT)
+	}
 	fmt.Fprintf(&b, "a=rtpmap:0 PCMU/8000\r\n")
-	fmt.Fprintf(&b, "a=rtpmap:101 telephone-event/8000\r\n")
-	fmt.Fprintf(&b, "a=fmtp:101 0-15\r\n")
+	fmt.Fprintf(&b, "a=rtpmap:%d telephone-event/8000\r\n", dtmfPT)
+	fmt.Fprintf(&b, "a=fmtp:%d 0-15\r\n", dtmfPT)
 	fmt.Fprintf(&b, "a=ptime:20\r\n")
-	fmt.Fprintf(&b, "a=sendrecv\r\n")
+	fmt.Fprintf(&b, "a=%s\r\n", dir)
 	return b.String()
 }
 
@@ -593,20 +689,43 @@ func ParseRTPPacket(pkt []byte, allowedPTs ...uint8) (pt byte, payload []byte, s
 		return 0, nil, 0, false
 	}
 	ssrc = binary.BigEndian.Uint32(pkt[8:12])
-	return pt, pkt[headerLen:], ssrc, true
+	// RTP extension length is in 32-bit words following its four-byte header.
+	if pkt[0]&0x10 != 0 {
+		if len(pkt)-headerLen < 4 {
+			return 0, nil, 0, false
+		}
+		headerLen += 4 + 4*int(binary.BigEndian.Uint16(pkt[headerLen+2:headerLen+4]))
+	}
+	end := len(pkt)
+	if pkt[0]&0x20 != 0 {
+		pad := int(pkt[end-1])
+		if pad == 0 {
+			return 0, nil, 0, false
+		}
+		end -= pad
+	}
+	if headerLen >= end {
+		return 0, nil, 0, false
+	}
+	return pt, pkt[headerLen:end], ssrc, true
 }
 
-// RTPBridge bridges two-way real-time voice RTP between a SIM's inner VirtualNIC UDP socket (IMS AMR-NB)
-// and a host LAN UDP socket (external SIP client G.711 PCMU) or WebRTC track!
+// RTPBridge bridges two-way real-time voice RTP between a SIM's inner VirtualNIC UDP socket
+// (IMS AMR-WB 16 kHz or AMR-NB 8 kHz) and a host LAN UDP socket (Opus 16 kHz or G.711 PCMU 8 kHz).
 type RTPBridge struct {
-	imsConn   net.PacketConn
-	imsTarget *net.UDPAddr
-	lanConn   *net.UDPConn
-	codec     *AMRCodec
-	imsAMRPT  uint8
-	imsDTMFPT uint8
-	lanDTMFPT uint8
-	logger    *slog.Logger
+	imsConn    net.PacketConn
+	imsTarget  *net.UDPAddr
+	lanConn    *net.UDPConn
+	codec      *AMRCodec
+	wbCodec    *AMRWBCodec
+	opus       *OpusCodec
+	useAMRWB   bool
+	useOpus    bool
+	imsAMRPT   uint8
+	imsDTMFPT  uint8
+	lanAudioPT uint8
+	lanDTMFPT  uint8
+	logger     *slog.Logger
 
 	targetMu        sync.RWMutex
 	lanTarget       *net.UDPAddr
@@ -623,8 +742,55 @@ type RTPBridge struct {
 	lanRxPkts atomic.Uint64
 	lanTxPkts atomic.Uint64
 	codecErrs atomic.Uint64
+	held      atomic.Bool
+	unholdIMS atomic.Bool
+	unholdLAN atomic.Bool
 	stopOnce  sync.Once
 	stopCh    chan struct{}
+}
+
+// SetHeld pauses or resumes media forwarding for SIP Hold/Unhold re-INVITEs.
+func (b *RTPBridge) SetHeld(h bool) {
+	if b == nil {
+		return
+	}
+	wasHeld := b.held.Swap(h)
+	if wasHeld && !h {
+		b.unholdIMS.Store(true)
+		b.unholdLAN.Store(true)
+	}
+}
+
+// UseOpus reports whether the LAN leg negotiated Opus wideband audio.
+func (b *RTPBridge) UseOpus() bool {
+	return b != nil && b.useOpus
+}
+
+// LANPayload returns the negotiated LAN audio payload type (Opus PT or 0 for PCMU).
+func (b *RTPBridge) LANPayload() uint8 {
+	if b == nil {
+		return 0
+	}
+	return b.lanAudioPT
+}
+
+// LANDTMFPayload returns the negotiated LAN telephone-event payload type.
+func (b *RTPBridge) LANDTMFPayload() uint8 {
+	if b == nil {
+		return 101
+	}
+	return b.lanDTMFPT
+}
+
+// LANPort returns the local UDP port bound for LAN RTP.
+func (b *RTPBridge) LANPort() uint16 {
+	if b == nil || b.lanConn == nil {
+		return 0
+	}
+	if ua, ok := b.lanConn.LocalAddr().(*net.UDPAddr); ok {
+		return uint16(ua.Port)
+	}
+	return 0
 }
 
 func StartRTPBridge(
@@ -668,20 +834,53 @@ func StartRTPBridge(
 	if lanDTMFPT == 0 {
 		lanDTMFPT = 101
 	}
+	imsAudioPT := imsRemote.AMRPayload
+	imsDTMFPT := imsRemote.DTMFPayload
+	var codecNB *AMRCodec
+	var codecWB *AMRWBCodec
+	if imsRemote.UseAMRWB && imsRemote.AMRWBPayload > 0 {
+		imsAudioPT = imsRemote.AMRWBPayload
+		if imsRemote.DTMF16kPayload > 0 {
+			imsDTMFPT = imsRemote.DTMF16kPayload
+		}
+		codecWB = NewAMRWBCodec(imsRemote.AMRWBOctetAligned, imsRemote.AMRWBFmtp)
+	} else {
+		codecNB = NewAMRCodecWithFmtp(imsRemote.OctetAligned, imsRemote.AMRFmtp)
+	}
+	var opusCodec *OpusCodec
+	lanAudioPT := uint8(0)
+	useOpus := lanRemote.UseOpus && lanRemote.OpusPayload > 0
+	if useOpus {
+		var oerr error
+		opusCodec, oerr = NewOpusCodec()
+		if oerr != nil {
+			logger.Warn("Opus init failed, falling back to PCMU", slog.String("err", oerr.Error()))
+			useOpus = false
+		} else {
+			lanAudioPT = lanRemote.OpusPayload
+		}
+	}
 	b := &RTPBridge{
 		imsConn:       imsUDP,
 		imsTarget:     &net.UDPAddr{IP: net.IP(imsRemote.Addr.AsSlice()), Port: int(imsRemote.Port)},
 		lanConn:       lanConn,
 		lanTarget:     initialLANTarget,
-		codec:         NewAMRCodecWithFmtp(imsRemote.OctetAligned, imsRemote.AMRFmtp),
-		imsAMRPT:      imsRemote.AMRPayload,
-		imsDTMFPT:     imsRemote.DTMFPayload,
+		codec:         codecNB,
+		wbCodec:       codecWB,
+		opus:          opusCodec,
+		useAMRWB:      imsRemote.UseAMRWB && imsRemote.AMRWBPayload > 0,
+		useOpus:       useOpus,
+		imsAMRPT:      imsAudioPT,
+		imsDTMFPT:     imsDTMFPT,
+		lanAudioPT:    lanAudioPT,
 		lanDTMFPT:     lanDTMFPT,
 		lanAllowedIPs: allowedLANIPs,
 		logger:        logger,
 		stopCh:        make(chan struct{}),
 	}
-	fmt.Printf("RTP negotiation IMS DTMF payload %d, LAN DTMF payload %d\n", imsRemote.DTMFPayload, lanDTMFPT)
+	fmt.Printf("RTP negotiation IMS codec=%s (pt=%d dtmf=%d) LAN codec=%s (pt=%d dtmf=%d)\n",
+		map[bool]string{true: "AMR-WB/16k", false: "AMR-NB/8k"}[b.useAMRWB], imsAudioPT, imsDTMFPT,
+		map[bool]string{true: "Opus/16k", false: "PCMU/8k"}[b.useOpus], lanAudioPT, lanDTMFPT)
 	b.logger.Debug("RTP media bridge started",
 		slog.Int("ims_local_port", int(imsLocalPort)),
 		slog.String("ims_remote", b.imsTarget.String()),
@@ -692,6 +891,12 @@ func StartRTPBridge(
 		slog.String("lan_local", lanConn.LocalAddr().String()),
 		slog.String("lan_remote", fmt.Sprint(b.lanTarget)),
 	)
+	if rawConn, rerr := lanConn.SyscallConn(); rerr == nil {
+		_ = rawConn.Control(func(fd uintptr) {
+			// DSCP EF (46 << 2 = 0xB8) for low-latency VoIP WMM/Tailscale queuing.
+			_ = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_TOS, 0xB8)
+		})
+	}
 	go b.imsToLANLoop()
 	go b.lanToIMSLoop()
 	return b, nil
@@ -702,6 +907,7 @@ func StartRTPBridge(
 // to the same telephone-event share a single timestamp even if audio is
 // interleaved between them.
 type rtpTimestampMapper struct {
+	step         uint32
 	nextAudioTS  uint32
 	hasDTMF      bool
 	lastDTMFInTS uint32
@@ -709,6 +915,10 @@ type rtpTimestampMapper struct {
 }
 
 func (m *rtpTimestampMapper) next(isDTMF bool, marker bool, inTS uint32) uint32 {
+	step := m.step
+	if step == 0 {
+		step = 160
+	}
 	if isDTMF {
 		if !m.hasDTMF || marker || inTS != m.lastDTMFInTS {
 			m.hasDTMF = true
@@ -718,14 +928,24 @@ func (m *rtpTimestampMapper) next(isDTMF bool, marker bool, inTS uint32) uint32 
 		return m.dtmfOutTS
 	}
 	out := m.nextAudioTS
-	m.nextAudioTS += 160
+	m.nextAudioTS += step
 	return out
 }
 
 func (b *RTPBridge) imsToLANLoop() {
 	buf := make([]byte, 2048)
+	var rtpBuf [512]byte
+	var opusBuf [256]byte
+	var ulawBuf [160]byte
+	var filter voiceDecimator
+	var interp voiceInterpolator
+	var clock audioClock
 	var seq uint16 = 1
-	tsMap := rtpTimestampMapper{nextAudioTS: 160}
+	lanStep := uint32(160)
+	if b.useOpus {
+		lanStep = 960 // RFC 7587 Opus RTP clock is 48000 Hz (20ms = 960 ticks)
+	}
+	tsMap := rtpTimestampMapper{step: lanStep, nextAudioTS: lanStep}
 	const ssrc uint32 = 0x564F5749
 
 	for {
@@ -744,56 +964,149 @@ func (b *RTPBridge) imsToLANLoop() {
 				slog.String("src", fmt.Sprint(src)),
 			)
 		}
-
-		var outPayload []byte
-		outPT := byte(0) // PCMU
-		isDTMF := b.imsDTMFPT > 0 && pt == b.imsDTMFPT
-		if isDTMF {
-			// Pass through RFC 4733 DTMF telephone-event mapped to LAN PT!
-			outPT = b.lanDTMFPT
-			outPayload = payload
-		} else {
-			ulaw, derr := b.codec.AMRPayloadToPCMU(payload)
-			if derr != nil {
-				if b.codecErrs.Add(1) == 1 {
-					b.logger.Warn("RTP bridge AMR decode error",
-						slog.Int("pt", int(pt)),
-						slog.Int("bytes", len(payload)),
-						slog.String("err", derr.Error()),
-					)
-				}
-				continue
-			}
-			outPayload = ulaw
-		}
-
-		inMarker := (buf[1] & 0x80) != 0
-		inTS := binary.BigEndian.Uint32(buf[4:8])
-		outTS := tsMap.next(isDTMF, inMarker, inTS)
-
-		rtp := make([]byte, 12+len(outPayload))
-		rtp[0] = 0x80
-		rtp[1] = outPT | (buf[1] & 0x80)
-		binary.BigEndian.PutUint16(rtp[2:4], seq)
-		binary.BigEndian.PutUint32(rtp[4:8], outTS)
-		binary.BigEndian.PutUint32(rtp[8:12], ssrc)
-		copy(rtp[12:], outPayload)
-		seq++
-
-		target := b.currentLANTarget()
-		if target == nil {
+		if b.held.Load() {
 			continue
 		}
-		if _, err := b.lanConn.WriteToUDP(rtp, target); err == nil {
-			b.lanTxPkts.Add(1)
+
+		isDTMF := b.imsDTMFPT > 0 && pt == b.imsDTMFPT
+		frames := [][]byte{payload}
+		inputStep := uint32(160)
+		if b.useAMRWB {
+			inputStep = 320
+		}
+		if !isDTMF {
+			aligned := false
+			if b.useAMRWB {
+				aligned = b.wbCodec.octetAligned
+			} else {
+				aligned = b.codec.octetAligned
+			}
+			frames, err = splitAMR(payload, aligned, b.useAMRWB)
+			if err != nil {
+				b.codecErrs.Add(1)
+				continue
+			}
+		}
+		for i, payload := range frames {
+			inTS := binary.BigEndian.Uint32(buf[4:8]) + uint32(i)*inputStep
+			inMarker := i == 0 && buf[1]&128 != 0
+			var outTS uint32
+			if isDTMF {
+				outTS = tsMap.next(true, inMarker, inTS)
+			} else {
+				var fresh bool
+				outTS, fresh = clock.mapFrame(inTS, inputStep, lanStep)
+				if !fresh {
+					continue
+				}
+				tsMap.nextAudioTS = outTS + lanStep
+			}
+			var outPayload []byte
+			outPT := b.lanAudioPT
+			if isDTMF {
+				// Pass through RFC 4733 DTMF telephone-event mapped to LAN PT!
+				outPT = b.lanDTMFPT
+				outPayload = payload
+			} else if b.useAMRWB {
+				pcm16, derr := b.wbCodec.DecodePCM16(payload)
+				if derr != nil {
+					if b.codecErrs.Add(1) == 1 {
+						b.logger.Warn("RTP bridge AMR-WB decode error",
+							slog.Int("pt", int(pt)),
+							slog.Int("bytes", len(payload)),
+							slog.String("err", derr.Error()),
+						)
+					}
+					continue
+				}
+				if b.useOpus {
+					enc, oerr := b.opus.Encode16k(pcm16, opusBuf[:])
+					if oerr != nil {
+						b.codecErrs.Add(1)
+						continue
+					}
+					outPayload = enc
+				} else {
+					pcm8 := filter.downsample16to8(pcm16)
+					for i, s := range pcm8 {
+						ulawBuf[i] = linearToUlaw(s)
+					}
+					outPayload = ulawBuf[:len(pcm8)]
+				}
+			} else if b.useOpus {
+				pcm8, derr := b.codec.AMRPayloadToPCM16(payload)
+				if derr != nil {
+					if b.codecErrs.Add(1) == 1 {
+						b.logger.Warn("RTP bridge AMR decode error",
+							slog.Int("pt", int(pt)),
+							slog.Int("bytes", len(payload)),
+							slog.String("err", derr.Error()),
+						)
+					}
+					continue
+				}
+				enc, oerr := b.opus.Encode16k(interp.upsample8to16(pcm8), opusBuf[:])
+				if oerr != nil {
+					b.codecErrs.Add(1)
+					continue
+				}
+				outPayload = enc
+			} else {
+				ulaw, derr := b.codec.AMRPayloadToPCMU(payload)
+				if derr != nil {
+					if b.codecErrs.Add(1) == 1 {
+						b.logger.Warn("RTP bridge AMR decode error",
+							slog.Int("pt", int(pt)),
+							slog.Int("bytes", len(payload)),
+							slog.String("err", derr.Error()),
+						)
+					}
+					continue
+				}
+				outPayload = ulaw
+			}
+
+			if 12+len(outPayload) > len(rtpBuf) {
+				continue
+			}
+			rtp := rtpBuf[:12+len(outPayload)]
+			rtp[0] = 0x80
+			rtp[1] = outPT
+			if inMarker {
+				rtp[1] |= 128
+			}
+			binary.BigEndian.PutUint16(rtp[2:4], seq)
+			binary.BigEndian.PutUint32(rtp[4:8], outTS)
+			binary.BigEndian.PutUint32(rtp[8:12], ssrc)
+			copy(rtp[12:], outPayload)
+			seq++
+
+			target := b.currentLANTarget()
+			if target == nil {
+				continue
+			}
+			if _, err := b.lanConn.WriteToUDP(rtp, target); err == nil {
+				b.lanTxPkts.Add(1)
+			}
 		}
 	}
 }
 
 func (b *RTPBridge) lanToIMSLoop() {
 	buf := make([]byte, 2048)
+	var rtpBuf [512]byte
+	var pending speechBuffer
+	var pcm16Buf [1920]int16
+	var pcm8Buf [960]int16
+	var filter voiceDecimator
+	var interp voiceInterpolator
+	var clock audioClock
 	var seq uint16 = 1
-	tsMap := rtpTimestampMapper{nextAudioTS: 160}
+	imsStep := uint32(160)
+	if b.useAMRWB {
+		imsStep = 320
+	}
+	tsMap := rtpTimestampMapper{step: imsStep, nextAudioTS: imsStep}
 	const ssrc uint32 = 0x494D5332
 
 	for {
@@ -812,55 +1125,93 @@ func (b *RTPBridge) lanToIMSLoop() {
 				slog.String("src", fmt.Sprint(raddr)),
 			)
 		}
-
-		var outPayload []byte
-		outPT := b.imsAMRPT
-		isDTMF := b.lanDTMFPT > 0 && pt == b.lanDTMFPT
-		if isDTMF {
-			if b.imsDTMFPT == 0 {
-				continue
-			}
-			outPT = b.imsDTMFPT
-			outPayload = payload
-		} else {
-			amr, eerr := b.codec.PCMUToAMRPayload(payload)
-			if eerr != nil {
-				if b.codecErrs.Add(1) == 1 {
-					b.logger.Warn("RTP bridge AMR encode error",
-						slog.Int("pt", int(pt)),
-						slog.Int("bytes", len(payload)),
-						slog.String("err", eerr.Error()),
-					)
-				}
-				continue
-			}
-			outPayload = amr
+		if b.held.Load() {
+			continue
 		}
 
-		inMarker := (buf[1] & 0x80) != 0
+		inMarker := buf[1]&128 != 0
 		inTS := binary.BigEndian.Uint32(buf[4:8])
-		outTS := tsMap.next(isDTMF, inMarker, inTS)
+		isDTMF := b.lanDTMFPT > 0 && pt == b.lanDTMFPT
+		send := func(outPT byte, outPayload []byte, outTS uint32, inMarker bool) {
+			if 12+len(outPayload) > len(rtpBuf) {
+				return
+			}
+			rtp := rtpBuf[:12+len(outPayload)]
+			rtp[0] = 0x80
+			rtp[1] = outPT
+			if inMarker {
+				rtp[1] |= 128
+			}
+			binary.BigEndian.PutUint16(rtp[2:4], seq)
+			binary.BigEndian.PutUint32(rtp[4:8], outTS)
+			binary.BigEndian.PutUint32(rtp[8:12], ssrc)
+			copy(rtp[12:], outPayload)
+			seq++
 
-		rtp := make([]byte, 12+len(outPayload))
-		rtp[0] = 0x80
-		rtp[1] = outPT | (buf[1] & 0x80)
-		binary.BigEndian.PutUint16(rtp[2:4], seq)
-		binary.BigEndian.PutUint32(rtp[4:8], outTS)
-		binary.BigEndian.PutUint32(rtp[8:12], ssrc)
-		copy(rtp[12:], outPayload)
-		seq++
-
-		if _, err := b.imsConn.WriteTo(rtp, b.imsTarget); err == nil {
-			b.imsTxPkts.Add(1)
-			if isDTMF && len(outPayload) >= 4 {
-				end := (outPayload[1] & 0x80) != 0
-				if inMarker || end {
-					dur := binary.BigEndian.Uint16(outPayload[2:4])
-					fmt.Printf("DTMF uplink forwarded pt=%d event=%d marker=%v end=%v dur=%d ts=%d inTS=%d\n",
-						outPT, outPayload[0], inMarker, end, dur, outTS, inTS)
+			if _, err := b.imsConn.WriteTo(rtp, b.imsTarget); err == nil {
+				b.imsTxPkts.Add(1)
+			}
+		}
+		if isDTMF {
+			if b.imsDTMFPT != 0 {
+				send(b.imsDTMFPT, payload, tsMap.next(true, inMarker, inTS), inMarker)
+			}
+			continue
+		}
+		var pcm []int16
+		step := uint32(160)
+		opus := pt == b.lanAudioPT && b.useOpus
+		if opus {
+			step = 960
+			pcm, err = b.opus.Decode16k(payload, pcm16Buf[:])
+			if err != nil {
+				b.codecErrs.Add(1)
+				continue
+			}
+		} else {
+			if len(payload) > len(pcm8Buf) {
+				b.codecErrs.Add(1)
+				continue
+			}
+			for i, v := range payload {
+				pcm8Buf[i] = ulawToLinear(v)
+			}
+			if b.useAMRWB {
+				pcm = interp.upsample8to16(pcm8Buf[:len(payload)])
+			} else {
+				// Keep PCMU to AMR-NB at its native rate in the shared frame buffer.
+				pcm = pcm16Buf[:2*len(payload)]
+				for i, v := range pcm8Buf[:len(payload)] {
+					pcm[2*i], pcm[2*i+1] = v, v
 				}
 			}
 		}
+		pending.push(pcm, inTS, step, inMarker, func(samples []int16, ts uint32, mark bool) {
+			outTS, fresh := clock.mapFrame(ts, step, imsStep)
+			if !fresh {
+				return
+			}
+			tsMap.nextAudioTS = outTS + imsStep
+			var amr []byte
+			if b.useAMRWB {
+				amr, err = b.wbCodec.EncodePCM16(samples)
+			} else {
+				var narrow [160]int16
+				if opus {
+					copy(narrow[:], filter.downsample16to8(samples))
+				} else {
+					for i := range narrow {
+						narrow[i] = samples[2*i]
+					}
+				}
+				amr, err = b.codec.PCM16ToAMRPayload(narrow[:])
+			}
+			if err != nil {
+				b.codecErrs.Add(1)
+				return
+			}
+			send(b.imsAMRPT, amr, outTS, mark)
+		})
 	}
 }
 
@@ -881,6 +1232,9 @@ func (b *RTPBridge) acceptIMSPacket(src net.Addr, pkt []byte) (pt byte, payload 
 	pt, payload, ssrc, ok := ParseRTPPacket(pkt, allowed...)
 	if !ok {
 		return 0, nil, false
+	}
+	if b.unholdIMS.Swap(false) {
+		b.imsSSRCLocked = false
 	}
 	if !b.imsSSRCLocked {
 		b.imsSSRC = ssrc
@@ -928,6 +1282,9 @@ func (b *RTPBridge) acceptLANPacket(raddr *net.UDPAddr, pkt []byte) (pt byte, pa
 		return 0, nil, false
 	}
 	allowed := []uint8{0} // PCMU
+	if b.useOpus && b.lanAudioPT != 0 {
+		allowed = append(allowed, b.lanAudioPT)
+	}
 	if b.lanDTMFPT > 0 {
 		allowed = append(allowed, b.lanDTMFPT)
 	}
@@ -943,6 +1300,9 @@ func (b *RTPBridge) acceptLANPacket(raddr *net.UDPAddr, pkt []byte) (pt byte, pa
 	newTarget := &net.UDPAddr{IP: append(net.IP(nil), raddr.IP...), Port: raddr.Port}
 
 	b.targetMu.Lock()
+	if b.unholdLAN.Swap(false) && b.lanSourceLocked && srcIP == b.lanSourceIP {
+		b.lanSSRC = ssrc
+	}
 	if b.lanSourceLocked {
 		if srcIP != b.lanSourceIP || ssrc != b.lanSSRC {
 			b.targetMu.Unlock()
@@ -977,7 +1337,15 @@ func (b *RTPBridge) Close() {
 		close(b.stopCh)
 		_ = b.imsConn.Close()
 		_ = b.lanConn.Close()
-		b.codec.Close()
+		if b.codec != nil {
+			b.codec.Close()
+		}
+		if b.wbCodec != nil {
+			b.wbCodec.Close()
+		}
+		if b.opus != nil {
+			b.opus.Close()
+		}
 		if b.logger != nil {
 			b.logger.Debug("RTP media bridge closed",
 				slog.Uint64("ims_rx_pkts", b.imsRxPkts.Load()),

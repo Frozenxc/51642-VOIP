@@ -100,6 +100,18 @@ type activeCall struct {
 	PendingIMSReply func(*ua.Message) error
 }
 
+type pendingOutboundCall struct {
+	lineID     string
+	fromUser   string
+	ims        *ua.Client
+	imsInv     *ua.Message
+	targetURI  string
+	lanReq     *ua.Message
+	lanPeer    localSIPPeer
+	cancel     context.CancelFunc
+	cancelled  atomic.Bool
+}
+
 // Server implements a native SIP B2BUA (UDP/TCP/TLS) supporting BOTH:
 //   - Unified single-port account-based routing (e.g. port 5060, different SIP username per SIM card)
 //   - Legacy per-SIM dedicated port blocks (e.g. 5060, 5070...)
@@ -120,13 +132,15 @@ type Server struct {
 	lines          map[string]*LineBridge // lineID -> active IMS bridge
 	contacts       map[string]*registeredContact
 	deviceContacts map[string]*registeredContact // username|net|addr -> registered device
-	callsByIMS     map[string]*activeCall
-	callsByLAN     map[string]*activeCall
-	pendingForks   map[string][]*activeCall // imsCallID -> unanswered ringing LAN legs
+	callsByIMS      map[string]*activeCall
+	callsByLAN      map[string]*activeCall
+	pendingOutbound map[string]*pendingOutboundCall // lanCallID -> dialing outbound call
+	pendingForks    map[string][]*activeCall        // imsCallID -> unanswered ringing LAN legs
 	jioEarlyMedia  map[string]earlyMedia
 	streams       map[*sipStream]struct{}
-	browserSinks  map[string]*BrowserAudioCall // callID -> active WebUI browser softphone audio session
-	onBrowserRing func(callID, lineID, caller string)
+	browserSinks     map[string]*BrowserAudioCall // callID -> active WebUI browser softphone audio session
+	onBrowserRing    func(callID, lineID, caller string)
+	hasBrowserActive func() bool
 	nonces        *nonceStore
 	closed        bool
 }
@@ -191,6 +205,12 @@ func NewServer(cfgMgr *config.Manager, db *store.Store, logger *slog.Logger, onC
 func (s *Server) SetBrowserRingCallback(cb func(callID, lineID, caller string)) {
 	s.mu.Lock()
 	s.onBrowserRing = cb
+	s.mu.Unlock()
+}
+
+func (s *Server) SetBrowserActiveCheck(fn func() bool) {
+	s.mu.Lock()
+	s.hasBrowserActive = fn
 	s.mu.Unlock()
 }
 
@@ -355,12 +375,42 @@ func (s *Server) writeLocalSIP(peer localSIPPeer, msg *ua.Message) {
 	}
 }
 
+var tailscaleCGNAT = netip.MustParsePrefix("100.64.0.0/10")
+
+func detectTailscaleIPv4() string {
+	ifaces, err := net.InterfaceAddrs()
+	if err != nil {
+		return ""
+	}
+	for _, a := range ifaces {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		if addr, ok := netip.AddrFromSlice(ipNet.IP.To4()); ok && tailscaleCGNAT.Contains(addr) {
+			return addr.String()
+		}
+	}
+	return ""
+}
+
 func (s *Server) advertisedIP() string {
 	ip := s.cfgMgr.Snapshot().Server.AdvertiseAddress
 	if ip == "" {
 		ip = config.DetectPrimaryLANIPv4()
 	}
 	return ip
+}
+
+func (s *Server) advertisedIPForPeer(peer localSIPPeer) string {
+	if rip := peerRemoteIP(peer); rip != nil {
+		if addr, ok := netip.AddrFromSlice(rip.To4()); ok && tailscaleCGNAT.Contains(addr) {
+			if tsIP := detectTailscaleIPv4(); tsIP != "" {
+				return tsIP
+			}
+		}
+	}
+	return s.advertisedIP()
 }
 
 func (s *Server) udpReadLoop(conn *net.UDPConn, pinnedLineID string) {
@@ -382,7 +432,7 @@ func (s *Server) udpReadLoop(conn *net.UDPConn, pinnedLineID string) {
 			return
 		}
 		srcIP := raddr.AddrPort().Addr().Unmap()
-		if localOnly && !lan.Contains(srcIP) && !(allowLoopback && srcIP.IsLoopback()) {
+		if localOnly && !lan.Contains(srcIP) && !tailscaleCGNAT.Contains(srcIP) && !(allowLoopback && srcIP.IsLoopback()) {
 			continue
 		}
 		if n < 16 {
@@ -425,6 +475,15 @@ func (s *Server) handleLocalSIPPacket(peer localSIPPeer, pinnedLineID string, ms
 	case "OPTIONS":
 		s.writeLocalSIP(peer, ua.BuildResponseFor(msg, 200, "OK"))
 		return
+
+	case "CANCEL":
+		s.mu.RLock()
+		hasPending := s.pendingOutbound[msg.CallID()] != nil
+		s.mu.RUnlock()
+		if hasPending {
+			s.handleLocalCancel(peer, msg)
+			return
+		}
 	}
 
 	lineCfg, fromUser, ok := s.requireLocalAuth(peer, pinnedLineID, msg)
@@ -438,7 +497,9 @@ func (s *Server) handleLocalSIPPacket(peer localSIPPeer, pinnedLineID string, ms
 		s.handleLocalSMS(peer, lineCfg, msg)
 	case "INVITE":
 		s.handleLocalOutboundInvite(peer, lineCfg, fromUser, msg)
-	case "BYE", "CANCEL":
+	case "CANCEL":
+		s.handleLocalCancel(peer, msg)
+	case "BYE":
 		status, reason := s.teardownCallFromLAN(msg.CallID(), lineCfg.ID, fromUser)
 		s.writeLocalSIP(peer, ua.BuildResponseFor(msg, status, reason))
 	default:
@@ -495,7 +556,7 @@ func (s *Server) sendLANCancel(ac *activeCall) {
 		Method:     "CANCEL",
 		RequestURI: peerTargetURI(ac.LANPeer, extractSIPUsername(ac.LANTo)),
 	}
-	cancel.AddHeader("Via", peerViaHeader(ac.LANPeer, s.advertisedIP(), branch))
+	cancel.AddHeader("Via", peerViaHeader(ac.LANPeer, s.advertisedIPForPeer(ac.LANPeer), branch))
 	cancel.AddHeader("Max-Forwards", "70")
 	cancel.AddHeader("From", ac.LANFrom)
 	cancel.AddHeader("To", ac.LANTo)
@@ -580,6 +641,40 @@ func (s *Server) handleLocalSMS(peer localSIPPeer, lineCfg config.LineConfig, re
 }
 
 func (s *Server) handleLocalOutboundInvite(peer localSIPPeer, lineCfg config.LineConfig, fromUser string, req *ua.Message) {
+	// Handle in-dialog re-INVITE (Hold / Resume / Session refresh) on an active call.
+	s.mu.RLock()
+	existing := s.callsByLAN[req.CallID()]
+	s.mu.RUnlock()
+	if existing != nil && existing.RTP != nil {
+		bodyLow := strings.ToLower(string(req.Body))
+		held := strings.Contains(bodyLow, "a=sendonly") ||
+			strings.Contains(bodyLow, "a=inactive") ||
+			strings.Contains(bodyLow, "c=in ip4 0.0.0.0")
+		existing.RTP.SetHeld(held)
+
+		ansDir := "sendrecv"
+		imsDir := "sendrecv"
+		if strings.Contains(bodyLow, "a=inactive") {
+			ansDir = "inactive"
+			imsDir = "inactive"
+		} else if held {
+			ansDir = "recvonly"
+			imsDir = "sendonly"
+		}
+		go s.sendIMSHoldReInvite(existing, imsDir)
+		advIP := s.advertisedIPForPeer(peer)
+		okResp := ua.BuildResponseFor(req, 200, "OK")
+		okResp.AddHeader("Contact", fmt.Sprintf("<%s>", peerLocalURI(peer, advIP, "vowifi")))
+		okResp.AddHeader("Content-Type", "application/sdp")
+		okResp.Body = []byte(media.BuildLocalSIPSDPForOffer(advIP, existing.RTP.LANPort(), media.SDPInfo{
+			UseOpus:     existing.RTP.UseOpus(),
+			OpusPayload: existing.RTP.LANPayload(),
+			DTMFPayload: existing.RTP.LANDTMFPayload(),
+		}, ansDir))
+		s.writeLocalSIP(peer, okResp)
+		return
+	}
+
 	s.writeLocalSIP(peer, ua.BuildResponseFor(req, 100, "Trying"))
 
 	s.mu.RLock()
@@ -666,7 +761,7 @@ func (s *Server) handleLocalOutboundInvite(peer localSIPPeer, lineCfg config.Lin
 	inv.SetHeader("Allow", "INVITE, ACK, CANCEL, BYE, PRACK, UPDATE, OPTIONS, MESSAGE, NOTIFY")
 	if lineCfg.JioODU {
 		s.mu.Lock()
-		s.jioEarlyMedia[imsCallID] = earlyMedia{lineCfg.ID, lb.IMS.LocalIP(), imsRTPPort}
+		s.jioEarlyMedia[imsCallID] = earlyMedia{line: lineCfg.ID, ip: lb.IMS.LocalIP(), port: imsRTPPort}
 		s.mu.Unlock()
 		defer func() {
 			s.mu.Lock()
@@ -682,8 +777,56 @@ func (s *Server) handleLocalOutboundInvite(peer localSIPPeer, lineCfg config.Lin
 	ctx, cancel := context.WithTimeout(context.Background(), s.cfgMgr.Snapshot().SIP.RingTimeout)
 	defer cancel()
 
+	pendingOut := &pendingOutboundCall{
+		lineID:    lineCfg.ID,
+		fromUser:  fromUser,
+		ims:       lb.IMS,
+		imsInv:    inv,
+		targetURI: targetURI,
+		lanReq:    req,
+		lanPeer:   peer,
+		cancel:    cancel,
+	}
+	s.mu.Lock()
+	if s.pendingOutbound == nil {
+		s.pendingOutbound = make(map[string]*pendingOutboundCall)
+	}
+	s.pendingOutbound[req.CallID()] = pendingOut
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.pendingOutbound, req.CallID())
+		s.mu.Unlock()
+	}()
+
 	var earlyAnswerSDP []byte
 	imsResp, txErr := lb.IMS.SendInviteAndWait(ctx, inv, s.cfgMgr.Snapshot().SIP.RingTimeout, captureIMSProvisionalSDP(&earlyAnswerSDP))
+	if pendingOut.cancelled.Load() {
+		if imsResp != nil && imsResp.StatusCode == 200 {
+			// Race: callee answered right as caller cancelled; ACK then immediately BYE.
+			dialogRoutes := ua.ExtractDialogRouteSet(imsResp, true)
+			ackURI := extractContactOrDefault(imsResp, targetURI)
+			ack := &ua.Message{Method: "ACK", RequestURI: ackURI}
+			lb.IMS.DecorateInDialogRequest(ack, dialogRoutes, true)
+			ack.SetHeader("From", fromHeader)
+			ack.SetHeader("To", imsResp.Header("To"))
+			ack.SetHeader("Call-ID", imsCallID)
+			invCSeq, _ := inv.CSeq()
+			ack.SetHeader("CSeq", fmt.Sprintf("%d ACK", invCSeq))
+			_ = lb.IMS.WriteProtected(ack)
+
+			bye := &ua.Message{Method: "BYE", RequestURI: ackURI}
+			lb.IMS.DecorateInDialogRequest(bye, dialogRoutes, true)
+			bye.SetHeader("From", fromHeader)
+			bye.SetHeader("To", imsResp.Header("To"))
+			bye.SetHeader("Call-ID", imsCallID)
+			bye.SetHeader("CSeq", fmt.Sprintf("%d BYE", lb.IMS.NextCSeq()))
+			_ = lb.IMS.WriteProtected(bye)
+		}
+		_ = lanRTPConn.Close()
+		_ = s.db.FinalizeCall(context.Background(), callRec.ID, "cancelled", "local cancel")
+		return
+	}
 	if txErr != nil || imsResp.StatusCode != 200 {
 		_ = lanRTPConn.Close()
 		status := "failed"
@@ -733,6 +876,15 @@ func (s *Server) handleLocalOutboundInvite(peer localSIPPeer, lineCfg config.Lin
 	}
 
 	answerSDP := imsAnswerSDP(imsResp, earlyAnswerSDP)
+	// An accepted in-dialog UPDATE supersedes the original INVITE negotiation.
+	if lineCfg.JioODU {
+		s.mu.Lock()
+		if update := s.jioEarlyMedia[imsCallID].updated; len(update) > 0 {
+			answerSDP = update
+		}
+		delete(s.jioEarlyMedia, imsCallID)
+		s.mu.Unlock()
+	}
 	imsSDP, serr := media.ParseSDP(string(answerSDP))
 	if serr != nil {
 		s.logger.Warn("failed to parse carrier SDP in outbound 200 OK",
@@ -791,14 +943,11 @@ func (s *Server) handleLocalOutboundInvite(peer localSIPPeer, lineCfg config.Lin
 		slog.Int("ims_sdp_port", int(imsSDP.Port)),
 	)
 
-	advIP := s.cfgMgr.Snapshot().Server.AdvertiseAddress
-	if advIP == "" {
-		advIP = config.DetectPrimaryLANIPv4()
-	}
+	advIP := s.advertisedIPForPeer(peer)
 	okResp := ua.BuildResponseFor(req, 200, "OK")
 	okResp.AddHeader("Contact", fmt.Sprintf("<%s>", peerLocalURI(peer, advIP, "vowifi")))
 	okResp.AddHeader("Content-Type", "application/sdp")
-	okResp.Body = []byte(media.BuildLocalSIPSDP(advIP, hostRTPPort))
+	okResp.Body = []byte(media.BuildLocalSIPSDPForOffer(advIP, hostRTPPort, lanSDP, "sendrecv"))
 	s.mu.Lock()
 	if current := s.callsByLAN[req.CallID()]; current == ac {
 		// The 200 OK carries the gateway's local To tag for this dialog. Store
@@ -936,6 +1085,49 @@ func (s *Server) HandleInboundIMSRequest(line config.LineConfig, lb *LineBridge,
 			s.onCallEv(callRec)
 		}
 		toTag := ua.RandomHex(6)
+
+		s.mu.Lock()
+		ringCB := s.onBrowserRing
+		browserActiveCheck := s.hasBrowserActive
+		targetContacts, totalContacts, expiredMatches := s.activeLineContactsLocked(line)
+		browserActive := ringCB != nil && (browserActiveCheck == nil || browserActiveCheck())
+		if len(targetContacts) == 0 && !browserActive {
+			s.mu.Unlock()
+			s.logger.Info("inbound IMS call rejected: no SIP client connected",
+				slog.String("line_id", line.ID),
+				slog.String("call_id", req.CallID()),
+				slog.String("caller", caller),
+				slog.Int("total_contacts", totalContacts),
+				slog.Int("expired_line_matches", expiredMatches),
+			)
+			unavail := ua.BuildResponseForWithTag(req, 480, "Temporarily Unavailable", toTag)
+			if lb != nil && lb.IMS != nil {
+				unavail.SetHeader("Contact", lb.IMS.VoiceContactHeader())
+			}
+			if err := replyFn(unavail); err != nil {
+				s.logger.Warn("failed to send 480 Temporarily Unavailable for inbound IMS INVITE",
+					slog.String("line_id", line.ID),
+					slog.String("call_id", req.CallID()),
+					slog.String("err", err.Error()),
+				)
+			}
+			_ = s.db.FinalizeCall(context.Background(), callRec.ID, "missed", "no sip client registered")
+			return
+		}
+		if browserActive {
+			s.browserSinks[req.CallID()] = &BrowserAudioCall{
+				CallID:       req.CallID(),
+				LineID:       line.ID,
+				Direction:    "in",
+				Peer:         caller,
+				localToTag:   toTag,
+				inboundReq:   req,
+				inboundReply: replyFn,
+				logger:       s.logger,
+			}
+		}
+		s.mu.Unlock()
+
 		ring180 := ua.BuildResponseForWithTag(req, 180, "Ringing", toTag)
 		if lb != nil && lb.IMS != nil {
 			ring180.SetHeader("Contact", lb.IMS.VoiceContactHeader())
@@ -949,24 +1141,6 @@ func (s *Server) HandleInboundIMSRequest(line config.LineConfig, lb *LineBridge,
 			)
 		}
 
-		// Notify WebUI browser softphone AND ring any registered external LAN SIP clients!
-		s.mu.Lock()
-		ringCB := s.onBrowserRing
-		if ringCB != nil {
-			s.browserSinks[req.CallID()] = &BrowserAudioCall{
-				CallID:       req.CallID(),
-				LineID:       line.ID,
-				Direction:    "in",
-				Peer:         caller,
-				localToTag:   toTag,
-				inboundReq:   req,
-				inboundReply: replyFn,
-				logger:       s.logger,
-			}
-		}
-		targetContacts, totalContacts, expiredMatches := s.activeLineContactsLocked(line)
-		s.mu.Unlock()
-
 		s.logger.Info("inbound IMS VoWiFi call INVITE",
 			slog.String("line_id", line.ID),
 			slog.String("call_id", req.CallID()),
@@ -977,7 +1151,7 @@ func (s *Server) HandleInboundIMSRequest(line config.LineConfig, lb *LineBridge,
 			slog.String("supported", req.Header("Supported")),
 			slog.Int("record_routes", len(req.HeaderValues("Record-Route"))),
 			slog.Int("body_bytes", len(req.Body)),
-			slog.Bool("browser_ring", ringCB != nil),
+			slog.Bool("browser_ring", browserActive),
 			slog.Bool("lan_contact_found", len(targetContacts) > 0),
 			slog.Int("lan_contact_count", len(targetContacts)),
 		)
@@ -989,7 +1163,7 @@ func (s *Server) HandleInboundIMSRequest(line config.LineConfig, lb *LineBridge,
 			)
 		}
 
-		if ringCB != nil {
+		if browserActive {
 			ringCB(req.CallID(), line.ID, caller)
 		}
 
@@ -1018,17 +1192,13 @@ func (s *Server) ringExternalSIPClients(line config.LineConfig, lb *LineBridge, 
 		)
 		return
 	}
-	advIP := s.cfgMgr.Snapshot().Server.AdvertiseAddress
-	if advIP == "" {
-		advIP = config.DetectPrimaryLANIPv4()
-	}
-
 	type legSend struct {
 		ac  *activeCall
 		inv *ua.Message
 	}
 	var legs []legSend
 	for _, ct := range contacts {
+		advIP := s.advertisedIPForPeer(ct.Peer)
 		lanRTPConn, hostRTPPort, err := s.allocHostRTPSocket()
 		if err != nil {
 			s.logger.Warn("failed to allocate host RTP socket for inbound call",
@@ -1232,14 +1402,14 @@ func (s *Server) handleLocalSIPResponse(resp *ua.Message) {
 		s.mu.Unlock()
 		lateContact := extractContactOrDefault(resp, peerTargetURI(ac.LANPeer, ""))
 		ack := &ua.Message{Method: "ACK", RequestURI: lateContact}
-		ack.AddHeader("Via", peerViaHeader(ac.LANPeer, s.advertisedIP(), ua.NewBranch()))
+		ack.AddHeader("Via", peerViaHeader(ac.LANPeer, s.advertisedIPForPeer(ac.LANPeer), ua.NewBranch()))
 		ack.AddHeader("From", ac.LANFrom)
 		ack.AddHeader("To", resp.Header("To"))
 		ack.AddHeader("Call-ID", ac.LANCallID)
 		ack.AddHeader("CSeq", "1 ACK")
 		s.writeLocalSIP(ac.LANPeer, ack)
 		bye := &ua.Message{Method: "BYE", RequestURI: lateContact}
-		bye.AddHeader("Via", peerViaHeader(ac.LANPeer, s.advertisedIP(), ua.NewBranch()))
+		bye.AddHeader("Via", peerViaHeader(ac.LANPeer, s.advertisedIPForPeer(ac.LANPeer), ua.NewBranch()))
 		bye.AddHeader("From", ac.LANFrom)
 		bye.AddHeader("To", resp.Header("To"))
 		bye.AddHeader("Call-ID", ac.LANCallID)
@@ -1271,7 +1441,7 @@ func (s *Server) handleLocalSIPResponse(resp *ua.Message) {
 		Method:     "ACK",
 		RequestURI: lanContact,
 	}
-	ack.AddHeader("Via", peerViaHeader(ac.LANPeer, s.advertisedIP(), ua.NewBranch()))
+	ack.AddHeader("Via", peerViaHeader(ac.LANPeer, s.advertisedIPForPeer(ac.LANPeer), ua.NewBranch()))
 	ack.AddHeader("From", ac.LANFrom)
 	ack.AddHeader("To", resp.Header("To"))
 	ack.AddHeader("Call-ID", ac.LANCallID)
@@ -1340,9 +1510,77 @@ func (s *Server) handleLocalSIPResponse(resp *ua.Message) {
 	ac.IMSTo = ac.PendingIMSReq.Header("From")
 	ac.IMSRoutes = ua.ExtractDialogRouteSet(ac.PendingIMSReq, false)
 	ac.IMSSDPBody = ims200Body
+	ac.IMSSDPBody = ims200Body
 	s.mu.Unlock()
 
 	_ = s.db.FinalizeCall(context.Background(), ac.DBRecordID, "answered", "")
+}
+
+func (s *Server) handleLocalCancel(peer localSIPPeer, msg *ua.Message) {
+	s.mu.RLock()
+	pending := s.pendingOutbound[msg.CallID()]
+	s.mu.RUnlock()
+	if pending != nil {
+		if peerLogAddr(peer) != peerLogAddr(pending.lanPeer) {
+			s.writeLocalSIP(peer, ua.BuildResponseFor(msg, 403, "Forbidden"))
+			return
+		}
+		pending.cancelled.Store(true)
+		pending.cancel()
+
+		// Forward RFC 3261 CANCEL to IMS P-CSCF with the exact Via branch and CSeq number of the INVITE.
+		if pending.ims != nil && pending.imsInv != nil {
+			invCSeq, _ := pending.imsInv.CSeq()
+			imsCancel := &ua.Message{
+				Method:     "CANCEL",
+				RequestURI: pending.targetURI,
+			}
+			imsCancel.SetHeader("Via", pending.imsInv.Header("Via"))
+			imsCancel.SetHeader("Max-Forwards", "70")
+			for _, r := range pending.imsInv.HeaderValues("Route") {
+				imsCancel.AddHeader("Route", r)
+			}
+			if sv := pending.imsInv.Header("Security-Verify"); sv != "" {
+				imsCancel.SetHeader("Security-Verify", sv)
+				imsCancel.SetHeader("Require", "sec-agree")
+				imsCancel.SetHeader("Proxy-Require", "sec-agree")
+			}
+			imsCancel.SetHeader("From", pending.imsInv.Header("From"))
+			imsCancel.SetHeader("To", pending.imsInv.Header("To"))
+			imsCancel.SetHeader("Call-ID", pending.imsInv.CallID())
+			imsCancel.SetHeader("CSeq", fmt.Sprintf("%d CANCEL", invCSeq))
+			if uaHdr := pending.imsInv.Header("User-Agent"); uaHdr != "" {
+				imsCancel.SetHeader("User-Agent", uaHdr)
+			}
+			if err := pending.ims.WriteProtected(imsCancel); err != nil {
+				s.logger.Warn("failed to send CANCEL to IMS P-CSCF",
+					slog.String("line_id", pending.lineID),
+					slog.String("ims_call_id", pending.imsInv.CallID()),
+					slog.String("err", err.Error()),
+				)
+			} else {
+				s.logger.Info("cancelled ringing outbound VoWiFi call",
+					slog.String("line_id", pending.lineID),
+					slog.String("ims_call_id", pending.imsInv.CallID()),
+					slog.String("lan_call_id", msg.CallID()),
+				)
+			}
+		}
+
+		s.writeLocalSIP(peer, ua.BuildResponseFor(msg, 200, "OK"))
+		s.writeLocalSIP(pending.lanPeer, ua.BuildResponseFor(pending.lanReq, 487, "Request Terminated"))
+		return
+	}
+
+	s.mu.RLock()
+	ac := s.callsByLAN[msg.CallID()]
+	s.mu.RUnlock()
+	if ac == nil {
+		s.writeLocalSIP(peer, ua.BuildResponseFor(msg, 481, "Call/Transaction Does Not Exist"))
+		return
+	}
+	status, reason := s.teardownCallFromLAN(msg.CallID(), ac.LineID, extractSIPUsername(ac.LANFrom))
+	s.writeLocalSIP(peer, ua.BuildResponseFor(msg, status, reason))
 }
 
 func (s *Server) teardownCallFromLAN(lanCallID, lineID, fromUser string) (int, string) {
@@ -1391,6 +1629,59 @@ func (s *Server) teardownCallFromLAN(lanCallID, lineID, fromUser string) (int, s
 		}
 	}
 	return 200, "OK"
+}
+
+func (s *Server) sendIMSHoldReInvite(ac *activeCall, dir string) {
+	if ac == nil || ac.IMSPeerURI == "" || ac.IMSSDPBody == "" {
+		return
+	}
+	s.mu.RLock()
+	lb := s.lines[ac.LineID]
+	s.mu.RUnlock()
+	if lb == nil || lb.IMS == nil {
+		return
+	}
+	sdp := ac.IMSSDPBody
+	for _, oldDir := range []string{"a=sendrecv", "a=sendonly", "a=recvonly", "a=inactive"} {
+		sdp = strings.ReplaceAll(sdp, oldDir, "a="+dir)
+	}
+	if !strings.Contains(sdp, "a="+dir) {
+		sdp += "a=" + dir + "\r\n"
+	}
+
+	reinv := &ua.Message{
+		Method:     "INVITE",
+		RequestURI: ac.IMSPeerURI,
+		Body:       []byte(sdp),
+	}
+	lb.IMS.DecorateInDialogRequest(reinv, ac.IMSRoutes, true)
+	reinv.SetHeader("From", ac.IMSFrom)
+	reinv.SetHeader("To", ac.IMSTo)
+	reinv.SetHeader("Call-ID", ac.IMSCallID)
+	reinv.SetHeader("CSeq", fmt.Sprintf("%d INVITE", lb.IMS.NextCSeq()))
+	reinv.SetHeader("Content-Type", "application/sdp")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := lb.IMS.SendInviteAndWait(ctx, reinv, 5*time.Second, nil)
+	if err != nil {
+		s.logger.Debug("IMS hold re-INVITE failed",
+			slog.String("ims_call_id", ac.IMSCallID),
+			slog.String("dir", dir),
+			slog.String("err", err.Error()),
+		)
+		return
+	}
+	if resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		ackTarget := extractContactOrDefault(resp, ac.IMSPeerURI)
+		ack := &ua.Message{Method: "ACK", RequestURI: ackTarget}
+		lb.IMS.DecorateInDialogRequest(ack, ac.IMSRoutes, true)
+		ack.SetHeader("From", ac.IMSFrom)
+		ack.SetHeader("To", resp.Header("To"))
+		ack.SetHeader("Call-ID", ac.IMSCallID)
+		ack.SetHeader("CSeq", fmt.Sprintf("%s ACK", strings.Fields(reinv.Header("CSeq"))[0]))
+		_ = lb.IMS.WriteProtected(ack)
+	}
 }
 
 func (s *Server) teardownCallFromIMS(imsCallID string) {
@@ -1454,7 +1745,7 @@ func (s *Server) teardownCallFromIMS(imsCallID string) {
 			Method:     "BYE",
 			RequestURI: lanTarget,
 		}
-		bye.AddHeader("Via", peerViaHeader(ac.LANPeer, s.advertisedIP(), ua.NewBranch()))
+		bye.AddHeader("Via", peerViaHeader(ac.LANPeer, s.advertisedIPForPeer(ac.LANPeer), ua.NewBranch()))
 		bye.AddHeader("From", fromHdr)
 		bye.AddHeader("To", toHdr)
 		bye.AddHeader("Call-ID", ac.LANCallID)
@@ -1477,8 +1768,8 @@ func (b *BrowserAudioCall) Close() {
 func (s *Server) allocHostRTPSocket() (*net.UDPConn, uint16, error) {
 	snap := s.cfgMgr.Snapshot()
 	bindIP := net.IPv4zero
-	if len(snap.Lines) == 1 && snap.Lines[0].JioODU {
-		bindIP = net.ParseIP(snap.Server.AdvertiseAddress)
+	if adv := net.ParseIP(snap.Server.AdvertiseAddress); adv != nil && adv.IsLoopback() {
+		bindIP = adv
 	}
 	span := uint32(max(200, snap.SIP.RTPPortEnd-snap.SIP.RTPPortStart))
 	base := uint32(max(10000, snap.SIP.RTPPortStart))

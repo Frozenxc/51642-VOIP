@@ -57,15 +57,21 @@ func TestParseSDPAndBuildIMSSDPAnswerMavenirO2(t *testing.T) {
 
 	ans := BuildIMSSDPAnswer(netip.MustParseAddr("2a03:dd00:13d8::1"), 37002, info)
 	for _, want := range []string{
-		"m=audio 37002 RTP/AVP 96 98",
-		"a=fmtp:96 mode-set=0,2,4,7;",
+		"m=audio 37002 RTP/AVP 99 98",
+		"a=rtpmap:99 AMR-WB/16000/1",
 		"a=rtpmap:98 telephone-event/8000",
 		"a=fmtp:98 0-15",
-		"a=maxptime:40",
+		"a=maxptime:20",
 	} {
 		if !strings.Contains(ans, want) {
 			t.Fatalf("answer missing %q:\n%s", want, ans)
 		}
+	}
+	// Preserve the original narrowband fallback check when WB is unavailable.
+	info.UseAMRWB = false
+	nb := BuildIMSSDPAnswer(netip.MustParseAddr("2a03:dd00:13d8::1"), 37002, info)
+	if !strings.Contains(nb, "m=audio 37002 RTP/AVP 96 98") || !strings.Contains(nb, "a=fmtp:96 mode-set=0,2,4,7;") {
+		t.Fatalf("narrowband fallback mismatch: %s", nb)
 	}
 	for _, forbid := range []string{"101", "maxptime:240"} {
 		if strings.Contains(ans, forbid) {

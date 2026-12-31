@@ -95,6 +95,7 @@ func NewServer(
 				"caller":  caller,
 			})
 		})
+		sipSrv.SetBrowserActiveCheck(s.HasWSClients)
 	}
 	s.registerRoutes()
 
@@ -980,6 +981,12 @@ func (s *Server) handleSoftphoneWS(w http.ResponseWriter, r *http.Request) {
 }
 
 // BroadcastJSON pushes a real-time JSON message to all connected WebUI WebSocket clients.
+func (s *Server) HasWSClients() bool {
+	s.wsMu.Lock()
+	defer s.wsMu.Unlock()
+	return len(s.wsClients) > 0
+}
+
 func (s *Server) BroadcastJSON(v any) {
 	b, err := json.Marshal(v)
 	if err != nil {
